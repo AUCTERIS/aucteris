@@ -597,6 +597,7 @@ impl Engine {
         ) else {
             anyhow::bail!("no runtime backend for {:?}", bot.runtime);
         };
+        let mcp_external = self.memory_server();
         let mut sandbox_options = SandboxOptions::from_level(bot.sandbox);
         if Self::folder_grants_apply(bot.sandbox, &bot.runtime)
             && Self::runtime_base(&bot.runtime) == "claude-code"
@@ -628,9 +629,9 @@ impl Engine {
             attachments: canonical_attachments(&bot.attachments),
             worktree: None,
             permission_timeout_ms: None,
-            use_mcp: false,
+            use_mcp: !mcp_external.is_empty(),
             mcp: None,
-            mcp_external: Vec::new(),
+            mcp_external,
             // Scoped grants stay disabled until confinement is proven, and
             // only writable grants may ever become rw mounts: a read-only
             // grant passed through here would silently gain write access.
@@ -646,6 +647,20 @@ impl Engine {
 
     /// Interrupt this chat's run: protocol-level interrupt on runtime
     /// sessions, process-tree kill on CLI backends.
+    /// Memory tools ride the external MCP slot. The binary is deliberately
+    /// looked up at run time: a missing server only disables memory.
+    fn memory_server(&self) -> Vec<serde_json::Value> {
+        let bin = std::env::var("AUCTERIS_MEMORY_BIN").unwrap_or_else(|_| "aucteris-memory".into());
+        let Some(bin) = resolve_executable(&bin) else {
+            return Vec::new();
+        };
+        let dir = self.data_dir.join("memory");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Vec::new();
+        }
+        vec![memory_server_config(&bin, &dir)]
+    }
+
     pub fn stop(&self, chat_id: u32) {
         self.sessions.stop(chat_id);
     }
@@ -690,17 +705,57 @@ fn compose_prompt(instructions: &str, prompt: &str) -> String {
 }
 
 pub fn executable_on_path(executable: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(executable);
-        candidate.is_file()
+    resolve_executable(executable).is_some()
+}
+
+fn resolve_executable(executable: &str) -> Option<PathBuf> {
+    let candidate = PathBuf::from(executable);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then_some(candidate);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(executable))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The memory MCP server config for one workspace. Memory is optional: no
+/// binary means no server, never a run failure.
+pub(crate) fn memory_server_config(bin: &Path, dir: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "config": {
+            "id": "aucteris-memory",
+            "name": "aucteris-memory",
+            "enabled": true,
+            "transport": "stdio",
+            "command": bin.display().to_string(),
+            "args": [],
+            "url": null,
+            "headers": {},
+            "env": { "AUCTERIS_MEMORY_DIR": dir.display().to_string() },
+            "always_load": true,
+        },
+        "resolved_headers": {},
+        "resolved_env": { "AUCTERIS_MEMORY_DIR": dir.display().to_string() },
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_server_config_carries_command_and_isolated_directory() {
+        let config = memory_server_config(
+            std::path::Path::new("/opt/bin/aucteris-memory"),
+            std::path::Path::new("/tmp/octelis-memory"),
+        );
+        assert_eq!(config["config"]["command"], "/opt/bin/aucteris-memory");
+        assert_eq!(config["config"]["transport"], "stdio");
+        assert_eq!(
+            config["config"]["env"]["AUCTERIS_MEMORY_DIR"],
+            "/tmp/octelis-memory"
+        );
+    }
 
     #[test]
     fn permission_levels_never_widen_access() {
