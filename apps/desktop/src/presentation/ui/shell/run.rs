@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::{Context, Window};
 
-use aucteris_harness::komet_proto::PermissionKind;
+use aucteris_harness::protocol::{PermissionChoice, PermissionKind};
 
 use super::Shell;
 use super::{is_deny, permission_label};
@@ -129,7 +129,7 @@ impl Shell {
             bot_id: bot.id,
             runtime: bot.runtime.to_string(),
             folder: bot.folder.to_string(),
-            allowed_folders: bot.allowed_folders.clone(),
+            folder_grants: bot.folder_grants.clone(),
             instructions: bot.instructions.to_string(),
             resume: self.workspace.chat().session_id.clone(),
             sandbox: bot.sandbox,
@@ -216,32 +216,48 @@ impl Shell {
                             tool_call_id: _,
                         } => {
                             let (title, mut detail) = permission_copy(&kind, &summary);
-                            let grant_folder = folder_to_grant(&shell.workspace, bot_id, &kind);
+                            let folder_offer = folder_offer(&shell.workspace, bot_id, &kind);
+                            // Persisted grants are managed only from the bot
+                            // permission center; never let runtime-provided
+                            // AllowAlways silently mutate its own grant store.
                             let mut buttons: Vec<_> = choices
                                 .iter()
+                                .filter(|choice| {
+                                    !matches!(choice, PermissionChoice::AllowAlways { .. })
+                                })
                                 .map(|choice| (permission_label(choice), choice.clone()))
                                 .collect();
                             if !choices.iter().any(is_deny) {
                                 buttons.push((
                                     permission_label(
-                                        &aucteris_harness::komet_proto::PermissionChoice::Deny,
+                                        &aucteris_harness::protocol::PermissionChoice::Deny,
                                     ),
-                                    aucteris_harness::komet_proto::PermissionChoice::Deny,
+                                    aucteris_harness::protocol::PermissionChoice::Deny,
                                 ));
                             }
-                            let grant_folder_choice = grant_folder.as_ref().map(|folder| {
-                                detail.push_str(&format!(
-                                    "\nApprove this folder for future runs: {folder}"
-                                ));
-                                let index = buttons.len();
-                                buttons.push((
-                                    "Allow and add folder".to_string(),
-                                    aucteris_harness::komet_proto::PermissionChoice::Allow,
-                                ));
-                                index
-                            });
+                            let grant_folder_choice = match folder_offer {
+                                FolderOffer::Grant(folder) => {
+                                    detail.push_str(&format!(
+                                        "\n{}{folder}",
+                                        model::GRANT_FOLDER_MARKER
+                                    ));
+                                    let index = buttons.len();
+                                    buttons.push((
+                                        "Ajouter ce dossier avec les droits choisis".to_string(),
+                                        aucteris_harness::protocol::PermissionChoice::Allow,
+                                    ));
+                                    Some(index)
+                                }
+                                FolderOffer::Unsupported => {
+                                    detail.push_str(
+                                        "\nCe runtime ne garantit pas la limitation aux dossiers choisis : l'autorisation reste ponctuelle.",
+                                    );
+                                    None
+                                }
+                                FolderOffer::NotApplicable => None,
+                            };
                             shell.waiting(Part::Approval {
-                                kicker: "Permission".to_string(),
+                                kicker: "Autorisation".to_string(),
                                 title,
                                 detail,
                                 request: Some(id),
@@ -564,10 +580,10 @@ fn permission_copy(kind: &PermissionKind, summary: &str) -> (String, String) {
     match kind {
         PermissionKind::Tool { name } => {
             let friendly = match name.to_ascii_lowercase().as_str() {
-                "read" | "read_file" | "readfile" => Some("Read a file"),
-                "write" | "write_file" | "edit" | "apply_patch" => Some("Update a file"),
-                "bash" | "exec" | "shell" => Some("Run a command"),
-                "web_search" | "websearch" | "search_web" => Some("Search the web"),
+                "read" | "read_file" | "readfile" => Some("Lire un fichier"),
+                "write" | "write_file" | "edit" | "apply_patch" => Some("Mettre à jour un fichier"),
+                "bash" | "exec" | "shell" => Some("Exécuter une commande"),
+                "web_search" | "websearch" | "search_web" => Some("Rechercher sur le web"),
                 _ => None,
             };
             let title = if !opaque(summary) && !summary.trim().is_empty() {
@@ -575,61 +591,101 @@ fn permission_copy(kind: &PermissionKind, summary: &str) -> (String, String) {
             } else if let Some(label) = friendly {
                 label.to_string()
             } else if !opaque(name) && !name.trim().is_empty() {
-                format!("Use {}", name.trim())
+                format!("Utiliser {}", name.trim())
             } else {
-                "Use a connected tool".to_string()
+                "Utiliser un outil connecté".to_string()
             };
             let detail = if !opaque(name) && !name.trim().is_empty() && friendly.is_none() {
-                format!("{} needs permission to continue.", name.trim())
+                format!("{} demande la permission de continuer.", name.trim())
             } else {
-                "A connected tool is requesting permission.".to_string()
+                "Un outil connecté demande la permission.".to_string()
             };
             (title, detail)
         }
         PermissionKind::Command { cmdline } => (
-            "Run a command".to_string(),
+            "Exécuter une commande".to_string(),
             if cmdline.trim().is_empty() {
-                "The agent wants to run a command.".to_string()
+                "L'agent souhaite exécuter une commande.".to_string()
             } else {
                 cmdline.clone()
             },
         ),
-        PermissionKind::FileWrite { path } => {
-            let name = std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or("file");
-            ("Update a file".to_string(), format!("File: {name}"))
-        }
+        PermissionKind::FileWrite { path } => (
+            "Mettre à jour un fichier".to_string(),
+            format!("Cible d'écriture : {path}"),
+        ),
     }
 }
 
-fn folder_to_grant(
-    workspace: &model::Workspace,
-    bot_id: u32,
-    kind: &PermissionKind,
-) -> Option<String> {
-    let bot = workspace.bot(bot_id)?;
-    if !engine::Engine::supports_scoped_folders(&bot.runtime)
-        || bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite
-    {
-        return None;
-    }
+/// What an approval card can offer beyond a one-shot allow.
+enum FolderOffer {
+    /// An explicit folder the card can persist, when the runtime can enforce it.
+    Grant(String),
+    /// The target lives outside the workspace but this runtime cannot confine
+    /// access to selected folders, so the card must not promise persistence.
+    Unsupported,
+    /// No extra folder is needed (target inside the private workspace).
+    NotApplicable,
+}
+
+fn folder_offer(workspace: &model::Workspace, bot_id: u32, kind: &PermissionKind) -> FolderOffer {
+    let Some(bot) = workspace.bot(bot_id) else {
+        return FolderOffer::NotApplicable;
+    };
     let PermissionKind::FileWrite { path } = kind else {
-        return None;
+        return FolderOffer::NotApplicable;
     };
     let target = std::path::Path::new(path);
-    let parent = target.parent()?.canonicalize().ok()?;
+    let Some(parent) = target
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+    else {
+        return FolderOffer::NotApplicable;
+    };
     let private = crate::infrastructure::storage::expand_home(&bot.folder)
         .canonicalize()
         .unwrap_or_else(|_| crate::infrastructure::storage::expand_home(&bot.folder));
     if parent.starts_with(private) {
-        return None;
+        return FolderOffer::NotApplicable;
+    }
+    if bot.sandbox != aucteris_harness::protocol::SandboxLevel::WorkspaceWrite {
+        return FolderOffer::NotApplicable;
+    }
+    if !engine::Engine::supports_scoped_folders(&bot.runtime) {
+        return FolderOffer::Unsupported;
     }
     let value = parent.to_string_lossy().to_string();
     if bot.allowed_folders.iter().any(|root| root == &value) {
-        return None;
+        return FolderOffer::NotApplicable;
     }
-    Some(value)
+    FolderOffer::Grant(value)
+}
+#[cfg(test)]
+mod permission_copy_tests {
+    use super::permission_copy;
+    use aucteris_harness::protocol::PermissionKind;
+
+    #[test]
+    fn file_write_card_shows_the_full_target_path() {
+        let (title, detail) = permission_copy(
+            &PermissionKind::FileWrite {
+                path: "/home/me/project/src/main.rs".to_string(),
+            },
+            "",
+        );
+        assert_eq!(title, "Mettre à jour un fichier");
+        assert!(detail.contains("/home/me/project/src/main.rs"));
+    }
+
+    #[test]
+    fn command_card_shows_the_exact_command() {
+        let (title, detail) = permission_copy(
+            &PermissionKind::Command {
+                cmdline: "rm -rf build".to_string(),
+            },
+            "",
+        );
+        assert_eq!(title, "Exécuter une commande");
+        assert_eq!(detail, "rm -rf build");
+    }
 }

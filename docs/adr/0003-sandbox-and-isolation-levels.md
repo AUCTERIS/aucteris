@@ -38,6 +38,18 @@ Trois niveaux coexistent, et le code les distingue explicitement :
 
 Règles qui en découlent :
 
+- Les droits ciblés par dossier doivent distinguer lecture et écriture dans le
+  modèle persistant. Les anciennes listes de dossiers sans droits explicites
+  sont migrées en lecture seule ; elles ne doivent jamais hériter implicitement
+  de l'écriture.
+- `supports_scoped_folders` ne constitue pas à lui seul une preuve de
+  confinement des commandes shell. Un droit ciblé ne peut être présenté comme
+  confiné que si l'adapter garantit l'application aux outils de fichiers et aux
+  processus. À défaut, la capacité doit être indiquée indisponible.
+- OpenCode reste indisponible pour les accès ciblés tant que le driver ne peut
+  pas sélectionner les chemins dans son sandbox. Le support Codex/Komet doit
+  être vérifié séparément au niveau du driver effectif, pas déduit du protocole.
+
 - Un adapter qui ne peut pas appliquer le niveau demandé doit le déclarer dans
   `capabilities().limitations` — pas de downgrade silencieux.
 - `allow_network: true` dans `CliBackend` est un shortcut documenté : les CLI

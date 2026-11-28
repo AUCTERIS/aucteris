@@ -1,6 +1,6 @@
-# Aucteris architecture
+# Octelis architecture
 
-Aucteris is a Cargo workspace with thin application entry points and one reusable engine crate. The desktop app and CLI are clients of the same core API.
+Octelis is a Cargo workspace with thin application entry points and one reusable engine crate. Internal package identifiers keep the historical `aucteris-*` names to avoid a risky rename; only user-facing identity is Octelis. The desktop app and CLI are clients of the same core API. User data migrates from `~/.local/share/aucteris` to `~/.local/share/octelis` on first launch, and the old tree is kept.
 
 Documentation: [docs/architecture](docs/architecture/README.md) (implemented vertical slice) and [docs/adr](docs/adr/README.md) (decision records). The full numbered architecture set lives in [AUCTERIS/aucteris-architecture](https://github.com/AUCTERIS/aucteris-architecture).
 

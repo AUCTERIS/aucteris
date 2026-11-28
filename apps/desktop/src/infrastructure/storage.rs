@@ -1,10 +1,10 @@
 //! Local UI persistence for bot profiles and plain chat history.
 
 use crate::domain::model::{
-    AppearancePreference, Author, Bot, Chat, MascotShape, Message, Mode, Part, Presence, Settings,
-    Workspace,
+    AppearancePreference, Author, Bot, Chat, FolderGrant, MascotShape, Message, Mode, Part,
+    Presence, Settings, Workspace,
 };
-use aucteris_harness::komet_proto::{PermissionChoice, SandboxLevel};
+use aucteris_harness::protocol::{PermissionChoice, SandboxLevel};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,8 @@ struct PersistedBot {
     folder: String,
     #[serde(default)]
     allowed_folders: Vec<String>,
+    #[serde(default)]
+    folder_grants: Vec<FolderGrant>,
     instructions: String,
     tokens: u64,
     /// Absent in files written before context limits were tracked.
@@ -218,6 +220,43 @@ pub struct AppStorage {
     path: PathBuf,
 }
 
+/// Copy Aucteris state into the Octelis data directory on first launch.
+///
+/// The old directory is never moved or deleted: users can still recover from
+/// it, and two installs pointed at the same base do not fight over the file.
+/// Copying happens in a sibling staging directory and is renamed into place, so
+/// an interrupted migration is retried instead of leaving partial state.
+fn migrate_legacy_data_dir(base: &Path, target: &Path) {
+    let legacy = base.join("aucteris");
+    if target.exists() || !legacy.exists() {
+        return;
+    }
+    let staging = base.join(".octelis-migrating");
+    let _ = std::fs::remove_dir_all(&staging);
+    if copy_tree(&legacy, &staging).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return;
+    }
+    if std::fs::rename(&staging, target).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&source, &destination)?;
+        } else {
+            std::fs::copy(&source, &destination)?;
+        }
+    }
+    Ok(())
+}
+
 impl AppStorage {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -226,13 +265,15 @@ impl AppStorage {
     }
 
     pub fn data_dir() -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME")
+        let base = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aucteris")
+            .unwrap_or_else(|| PathBuf::from("."));
+        let target = base.join("octelis");
+        migrate_legacy_data_dir(&base, &target);
+        target
     }
 
     pub fn bot_workspace_path(data_dir: &Path, bot_id: u32) -> PathBuf {
@@ -329,6 +370,17 @@ impl From<PersistedWorkspace> for Workspace {
                 presence: Presence::Resting,
                 activity: "Ready".into(),
                 folder: bot.folder.into(),
+                folder_grants: if bot.folder_grants.is_empty() {
+                    // Legacy folders never recorded separate rights; migrate
+                    // conservatively rather than preserving implicit writes.
+                    bot.allowed_folders
+                        .iter()
+                        .cloned()
+                        .map(FolderGrant::read_only)
+                        .collect()
+                } else {
+                    bot.folder_grants
+                },
                 allowed_folders: bot.allowed_folders,
                 instructions: bot.instructions.into(),
                 tokens: bot.tokens,
@@ -359,7 +411,13 @@ impl From<&Bot> for PersistedBot {
             mascot: bot.mascot.id_str().to_string(),
             runtime: bot.runtime.to_string(),
             folder: bot.folder.to_string(),
-            allowed_folders: bot.allowed_folders.clone(),
+            allowed_folders: bot
+                .folder_grants
+                .iter()
+                .filter(|grant| grant.write)
+                .map(|grant| grant.path.clone())
+                .collect(),
+            folder_grants: bot.folder_grants.clone(),
             instructions: bot.instructions.to_string(),
             tokens: bot.tokens,
             context_limit: bot.context_limit,
@@ -729,6 +787,7 @@ mod tests {
             activity: "Ready".into(),
             folder: "/tmp".into(),
             allowed_folders: Vec::new(),
+            folder_grants: Vec::new(),
             instructions: String::new().into(),
             tokens: 0,
             context_limit: None,
@@ -791,16 +850,16 @@ mod tests {
                 undone: true,
             },
             Part::Approval {
-                kicker: "Permission".to_string(),
-                title: "Run command".to_string(),
+                kicker: "Autorisation".to_string(),
+                title: "Exécuter une commande".to_string(),
                 detail: "cargo publish".to_string(),
                 request: Some(42),
                 choices: vec![
-                    ("Allow once".to_string(), PermissionChoice::Allow),
-                    ("Deny".to_string(), PermissionChoice::Deny),
+                    ("Autoriser une fois".to_string(), PermissionChoice::Allow),
+                    ("Refuser".to_string(), PermissionChoice::Deny),
                 ],
                 grant_folder_choice: None,
-                resolved: Some("Allowed".to_string()),
+                resolved: Some("Autorisé".to_string()),
             },
             Part::Question {
                 request: 7,
@@ -934,6 +993,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_folder_grants_migrate_to_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        std::fs::write(
+            storage.path.clone(),
+            r#"{"bots":[{"id":1,"name":"Old","role":"Research","color":0,"mascot":"circle","runtime":"codex","folder":"/tmp/private","allowed_folders":["/tmp/shared"],"instructions":"","tokens":0}],"chats":[],"tokens_used":0,"tokens_cap":100}"#,
+        ).unwrap();
+        let (workspace, _) = storage.load();
+        let grant = &workspace.bots[0].folder_grants[0];
+        assert_eq!(grant.path, "/tmp/shared");
+        assert!(grant.read);
+        assert!(!grant.write);
+    }
+
+    #[test]
     fn legacy_file_without_settings_loads_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let storage = AppStorage::new(dir.path());
@@ -1005,5 +1079,52 @@ mod tests {
         let message = Message::from(message);
         assert!(message.parts.is_empty());
         assert_eq!(message.author, Author::You);
+    }
+
+    #[test]
+    fn octelis_migrates_aucteris_state_without_deleting_it() {
+        let base = std::env::temp_dir().join(format!("octelis-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("aucteris");
+        std::fs::create_dir_all(legacy.join("bot-workspaces/1")).unwrap();
+        std::fs::write(legacy.join("desktop-state.json"), "{\"bots\":[]}").unwrap();
+        std::fs::write(legacy.join("bot-workspaces/1/notes.md"), "notes").unwrap();
+        let target = base.join("octelis");
+
+        migrate_legacy_data_dir(&base, &target);
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("desktop-state.json")).unwrap(),
+            "{\"bots\":[]}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("bot-workspaces/1/notes.md")).unwrap(),
+            "notes"
+        );
+        assert!(
+            legacy.join("desktop-state.json").exists(),
+            "legacy Aucteris data must remain readable"
+        );
+
+        // A second launch never overwrites state Octelis already owns.
+        std::fs::write(target.join("desktop-state.json"), "{}").unwrap();
+        migrate_legacy_data_dir(&base, &target);
+        assert_eq!(
+            std::fs::read_to_string(target.join("desktop-state.json")).unwrap(),
+            "{}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_is_a_noop_without_legacy_data() {
+        let base = std::env::temp_dir().join(format!("octelis-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("octelis");
+        migrate_legacy_data_dir(&base, &target);
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

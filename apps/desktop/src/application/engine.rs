@@ -1,12 +1,10 @@
-//! Desktop integration with the embedded Aucteris execution engine.
+//! Desktop integration with the embedded Octelis execution engine.
 
 use crate::application::session::{self, Sessions};
 use aucteris_core::{AucterisCore, CoreConfig};
-use aucteris_harness::komet_proto::{
-    ClaudeSandbox, PermissionChoice, RunRequest, SandboxLevel, SandboxOptions,
-};
+use aucteris_harness::protocol::{PermissionChoice, SandboxLevel, SandboxOptions, SessionRequest};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -308,7 +306,7 @@ pub struct BotRunConfig {
     pub bot_id: u32,
     pub runtime: String,
     pub folder: String,
-    pub allowed_folders: Vec<String>,
+    pub folder_grants: Vec<crate::domain::model::FolderGrant>,
     pub instructions: String,
     /// Harness-native session id from the chat's previous turn.
     pub resume: Option<String>,
@@ -316,11 +314,25 @@ pub struct BotRunConfig {
 }
 
 impl Engine {
-    /// Persistent scoped directories are supported by Claude's native
-    /// additionalDirectories and Gemini's bubblewrap mount plan.
-    pub fn supports_scoped_folders(runtime: &str) -> bool {
-        matches!(Self::runtime_base(runtime), "claude-code" | "gemini")
+    /// No currently exposed runtime has verified confinement for both file
+    /// tools and shell/process access to selected paths. Keep scoped grants
+    /// disabled until that end-to-end guarantee is established.
+    pub fn supports_scoped_folders(_runtime: &str) -> bool {
+        false
     }
+
+    /// Full access is the only level that answers approvals automatically;
+    /// every other level keeps permission cards in the loop.
+    pub(crate) fn requires_approval(level: SandboxLevel) -> bool {
+        level != SandboxLevel::DangerFullAccess
+    }
+
+    /// Folder grants only apply in WorkspaceWrite, and only for runtimes whose
+    /// confinement is actually proven. Full access needs no grant list.
+    pub(crate) fn folder_grants_apply(level: SandboxLevel, runtime: &str) -> bool {
+        level == SandboxLevel::WorkspaceWrite && Self::supports_scoped_folders(runtime)
+    }
+
     pub fn open() -> anyhow::Result<Self> {
         let data_dir = crate::infrastructure::storage::AppStorage::data_dir();
         let core = AucterisCore::open(CoreConfig::new(&data_dir))?;
@@ -387,7 +399,7 @@ impl Engine {
     pub fn discover_models(&self) -> usize {
         let mut discovered = 0;
         for cli in &self.available {
-            let Some(harness) = session::komet_backend(cli.id) else {
+            let Some(harness) = session::runtime_backend(cli.id) else {
                 continue;
             };
             let Ok(models) = self.sessions.models(harness.as_ref()) else {
@@ -509,14 +521,31 @@ impl Engine {
             }
         }
 
-        // One runtime path for every CLI: komet driver when it exists,
+        // Only grants that actually resolve inside themselves are effective;
+        // an invalid path (missing, relative, symlinked away) is dropped rather
+        // than silently passed to the runtime sandbox.
+        let writable_grants: Vec<PathBuf> = bot
+            .folder_grants
+            .iter()
+            .filter(|grant| grant.write)
+            .filter(|grant| {
+                crate::domain::model::authorize(
+                    std::slice::from_ref(*grant),
+                    Path::new(&grant.path),
+                    true,
+                )
+            })
+            .map(|grant| PathBuf::from(&grant.path))
+            .collect();
+
+        // One runtime path for every CLI: the vendored runtime driver when it exists,
         // otherwise the core adapter wrapped as a session backend (gemini,
         // mock) — same events, same controls, honestly degraded caps.
         let Some(harness) = session::backend(
             &bot.runtime,
             self.core.runtimes(),
-            if bot.sandbox == SandboxLevel::WorkspaceWrite {
-                bot.allowed_folders.iter().map(PathBuf::from).collect()
+            if Self::folder_grants_apply(bot.sandbox, &bot.runtime) {
+                writable_grants.clone()
             } else {
                 Vec::new()
             },
@@ -524,16 +553,19 @@ impl Engine {
             anyhow::bail!("no runtime backend for {:?}", bot.runtime);
         };
         let mut sandbox_options = SandboxOptions::from_level(bot.sandbox);
-        if Self::runtime_base(&bot.runtime) == "claude-code"
-            && bot.sandbox == SandboxLevel::WorkspaceWrite
+        if Self::folder_grants_apply(bot.sandbox, &bot.runtime)
+            && Self::runtime_base(&bot.runtime) == "claude-code"
         {
-            let claude = sandbox_options
-                .claude
-                .get_or_insert_with(ClaudeSandbox::default);
-            claude.additional_directories = bot.allowed_folders.clone();
+            sandbox_options.set_claude_additional_directories(
+                writable_grants
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+            );
         }
-        let request = RunRequest {
+        let request = SessionRequest {
             prompt: full_prompt,
+            runtime: bot.runtime.clone(),
             harness: None,
             model: bot
                 .runtime
@@ -546,7 +578,7 @@ impl Engine {
             sandbox_options: Some(sandbox_options),
             // Full access means exactly that; every other level keeps the
             // harness in its approval mode so the card can gate the call.
-            auto_approve: bot.sandbox == SandboxLevel::DangerFullAccess,
+            auto_approve: !Self::requires_approval(bot.sandbox),
             resume: bot.resume.clone(),
             attachments: Vec::new(),
             worktree: None,
@@ -554,12 +586,20 @@ impl Engine {
             use_mcp: false,
             mcp: None,
             mcp_external: Vec::new(),
+            // Scoped grants stay disabled until confinement is proven, and
+            // only writable grants may ever become rw mounts: a read-only
+            // grant passed through here would silently gain write access.
+            allowed_folders: if Self::folder_grants_apply(bot.sandbox, &bot.runtime) {
+                writable_grants.clone()
+            } else {
+                Vec::new()
+            },
         };
         self.sessions.start(chat_id, harness, request, events);
         Ok(())
     }
 
-    /// Interrupt this chat's run: protocol-level interrupt on komet
+    /// Interrupt this chat's run: protocol-level interrupt on runtime
     /// sessions, process-tree kill on CLI backends.
     pub fn stop(&self, chat_id: u32) {
         self.sessions.stop(chat_id);
@@ -595,7 +635,7 @@ impl Engine {
 
 /// The prompt the agent receives: standing instructions, then the ask.
 fn compose_prompt(instructions: &str, prompt: &str) -> String {
-    let guidance = "Aucteris is a general-purpose assistant. Answer the user's request directly in the conversation. For comparisons, tables, JSON, and CSV, include the actual structured result in your answer instead of only creating files or reporting their paths. Do not create or edit files or run commands unless the user explicitly requests an artifact or an action that requires it. When returning HTML in a fenced html block, tell the user to use the Preview control provided with the block.";
+    let guidance = "Octelis is a general-purpose assistant. Answer the user's request directly in the conversation. For comparisons, tables, JSON, and CSV, include the actual structured result in your answer instead of only creating files or reporting their paths. Do not create or edit files or run commands unless the user explicitly requests an artifact or an action that requires it. When returning HTML in a fenced html block, tell the user to use the Preview control provided with the block.";
     let instructions = instructions.trim();
     if instructions.is_empty() {
         format!("{guidance}\n\nUser request:\n{prompt}")
@@ -612,4 +652,29 @@ pub fn executable_on_path(executable: &str) -> bool {
         let candidate = dir.join(executable);
         candidate.is_file()
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_levels_never_widen_access() {
+        assert!(Engine::requires_approval(SandboxLevel::ReadOnly));
+        assert!(Engine::requires_approval(SandboxLevel::WorkspaceWrite));
+        assert!(!Engine::requires_approval(SandboxLevel::DangerFullAccess));
+
+        for cli in SUPPORTED.iter() {
+            // No runtime proves end-to-end confinement yet, so explicit
+            // folders stay inactive at every level.
+            assert!(!Engine::folder_grants_apply(SandboxLevel::ReadOnly, cli.id));
+            assert!(!Engine::folder_grants_apply(
+                SandboxLevel::WorkspaceWrite,
+                cli.id
+            ));
+            assert!(!Engine::folder_grants_apply(
+                SandboxLevel::DangerFullAccess,
+                cli.id
+            ));
+        }
+    }
 }

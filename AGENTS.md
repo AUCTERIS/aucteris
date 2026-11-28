@@ -51,6 +51,24 @@ For every request:
 - Preserve the upstream license notice for copied assets. Prefer a color variant for a recognizable provider or service brand, and a monochrome/current-color variant when the existing interface tints icons.
 - Keep using the existing Aucteris icon set for generic actions. Use a brand mark only when the action belongs to that service; if LobeHub has no matching mark, choose a relevant existing generic icon instead of an unrelated logo.
 
+## Dev Build Guidelines (low-resource machine)
+
+This machine has 4 cores and 8 GB RAM. Build settings in `.cargo/config.toml` and
+`Cargo.toml` are tuned so `rustc` does not saturate the machine:
+
+- Build jobs are capped at 2 (`.cargo/config.toml`) — never raise this; it keeps
+  cores and RAM free for the editor, rust-analyzer and the OS.
+- Dev dependencies build at `opt-level = 0` (`profile.dev.package."*"` in
+  `Cargo.toml`) — the biggest compile-time win. Keep application code at
+  `opt-level = 1`.
+- Linker is `clang` + `mold` (`.cargo/config.toml`) to cut link time on gpui.
+
+When iterating:
+- Use `cargo check -p <crate>` for fast feedback; only run a full `cargo build`
+  when you need to launch the app.
+- Don't run `cargo build/check` concurrently with rust-analyzer's work on the
+  same workspace — they contend on the same lockfile and double memory use.
+
 ### Anti-Rationalization
 
 The following thoughts are incorrect:

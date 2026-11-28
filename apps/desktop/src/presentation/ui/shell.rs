@@ -19,7 +19,7 @@ use crate::domain::model::{AppearancePreference, Settings, Workspace};
 use crate::infrastructure::storage::AppStorage;
 use crate::presentation::theme::{Appearance, Theme, metrics, text as typo};
 use crate::presentation::ui::dialog::{Dialog, ProviderPicker};
-use aucteris_harness::komet_proto::{PermissionChoice, Scope};
+use aucteris_harness::protocol::{PermissionChoice, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,7 +182,7 @@ impl Shell {
 
     pub(crate) fn persist_workspace(&self) {
         if let Err(error) = self.storage.save(&self.workspace, &self.settings) {
-            eprintln!("failed to save Aucteris desktop state: {error:#}");
+            eprintln!("failed to save Octelis desktop state: {error:#}");
         }
     }
     pub(crate) fn running(&self) -> bool {
@@ -356,13 +356,13 @@ impl Render for Shell {
 /// What a permission button says.
 fn permission_label(choice: &PermissionChoice) -> String {
     match choice {
-        PermissionChoice::Allow => "Allow once".to_string(),
+        PermissionChoice::Allow => "Autoriser une fois".to_string(),
         PermissionChoice::AllowAlways { scope } => match scope {
-            Scope::Chat => "Allow in this conversation".to_string(),
-            Scope::Repo => "Allow in this project".to_string(),
-            Scope::Pattern(pattern) => format!("Always for {pattern}"),
+            Scope::Chat => "Toujours autoriser dans cette conversation".to_string(),
+            Scope::Repo => "Toujours autoriser dans ce projet".to_string(),
+            Scope::Pattern(pattern) => format!("Toujours autoriser pour {pattern}"),
         },
-        PermissionChoice::Deny => "Deny".to_string(),
+        PermissionChoice::Deny => "Refuser".to_string(),
     }
 }
 
@@ -383,5 +383,23 @@ mod responsive_tests {
             false,
             metrics::PANEL_COLLAPSE_WIDTH + 1.0
         ));
+    }
+}
+#[cfg(test)]
+mod permission_tests {
+    use super::permission_label;
+    use aucteris_harness::protocol::{PermissionChoice, Scope};
+
+    #[test]
+    fn permission_buttons_are_explicit_and_localized() {
+        assert_eq!(
+            permission_label(&PermissionChoice::Allow),
+            "Autoriser une fois"
+        );
+        assert_eq!(permission_label(&PermissionChoice::Deny), "Refuser");
+        assert_eq!(
+            permission_label(&PermissionChoice::AllowAlways { scope: Scope::Chat }),
+            "Toujours autoriser dans cette conversation"
+        );
     }
 }

@@ -36,7 +36,7 @@ fn empty_state_content(has_cli: bool, has_bots: bool) -> EmptyStateContent {
     match (has_cli, has_bots) {
         (false, _) => EmptyStateContent {
             title: "Connect an agent CLI",
-            body: "Aucteris runs local agent CLIs. Open Providers to see what is available, install one, then return here to create your first bot.",
+            body: "Octelis runs local agent CLIs. Open Providers to see what is available, install one, then return here to create your first bot.",
             action_label: "Choose a provider",
             action: EmptyStateAction::OpenProviders,
         },

@@ -3,8 +3,9 @@
 //! This is deliberately plain data — no entities, no async. The shell owns one
 //! [`Workspace`] is the UI's persisted view of the integrated local engine.
 
-use aucteris_harness::komet_proto::{PermissionChoice, SandboxLevel};
+use aucteris_harness::protocol::{PermissionChoice, SandboxLevel};
 use gpui::SharedString;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 /// Sidebar/message timestamp label. `HH:MM` local time — the sidebar shows
@@ -18,9 +19,9 @@ pub fn timestamp_now() -> SharedString {
 /// How a sandbox level reads in a row or a status strip.
 pub fn sandbox_label(level: SandboxLevel) -> &'static str {
     match level {
-        SandboxLevel::ReadOnly => "Read-only",
-        SandboxLevel::WorkspaceWrite => "Workspace write",
-        SandboxLevel::DangerFullAccess => "Full access",
+        SandboxLevel::ReadOnly => "Lecture seule",
+        SandboxLevel::WorkspaceWrite => "Écriture de l'espace de travail",
+        SandboxLevel::DangerFullAccess => "Accès complet",
     }
 }
 
@@ -110,6 +111,99 @@ impl MascotShape {
     }
 }
 
+/// Detail-line marker that carries a folder to persist from an approval card.
+/// Shared by the card producer and the answer handler so translations cannot
+/// silently stop the grant from being saved.
+pub const GRANT_FOLDER_MARKER: &str = "Dossier à ajouter pour les prochaines exécutions : ";
+
+/// Persistent access rights for one user-selected directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FolderGrant {
+    pub path: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+impl FolderGrant {
+    pub fn read_only(path: String) -> Self {
+        Self {
+            path,
+            read: true,
+            write: false,
+        }
+    }
+
+    /// Whether this grant allows `path` for the requested action.
+    ///
+    /// Both sides are canonicalized, so a symlink cannot make a target look
+    /// inside the grant while resolving outside it. A target that does not
+    /// exist yet (creating a file) is resolved through its nearest existing
+    /// ancestor, which is the directory the runtime will actually write into.
+    pub fn permits(&self, path: &Path, write: bool) -> bool {
+        if !(if write { self.write } else { self.read }) {
+            return false;
+        }
+        let Ok(root) = canonical_existing(Path::new(&self.path)) else {
+            return false;
+        };
+        let Some(target) = resolve_target(path) else {
+            return false;
+        };
+        target.starts_with(&root)
+    }
+}
+
+/// Central authorization for one filesystem action: rights are additive across
+/// grants, order-independent, and a read-only grant never becomes writable
+/// because another grant covers the same path.
+pub fn authorize(grants: &[FolderGrant], path: &Path, write: bool) -> bool {
+    grants.iter().any(|grant| grant.permits(path, write))
+}
+
+/// Folder grant to persist after an approval. A one-shot allow (or a denial)
+/// never persists; only an explicit always-scoped choice creates a grant, and
+/// it starts read-only so the approval cannot widen write access.
+pub fn grant_from_choice(choice: &PermissionChoice, folder: &str) -> Option<FolderGrant> {
+    match choice {
+        PermissionChoice::AllowAlways { .. } => Some(FolderGrant::read_only(folder.to_string())),
+        _ => None,
+    }
+}
+
+fn canonical_existing(path: &Path) -> std::io::Result<PathBuf> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "grant path escapes its parent",
+        ));
+    }
+    path.canonicalize()
+}
+
+/// Canonical form of a path that may not exist yet. Missing trailing
+/// components are kept verbatim under the nearest existing ancestor.
+fn resolve_target(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    if let Ok(existing) = path.canonicalize() {
+        return Some(existing);
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        missing.push(current.file_name()?.to_os_string());
+        current = current.parent()?;
+        if let Ok(base) = current.canonicalize() {
+            let mut resolved = base;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Bot {
     pub id: u32,
@@ -128,8 +222,10 @@ pub struct Bot {
     pub activity: SharedString,
     /// Private, automatically assigned workspace for this bot.
     pub folder: SharedString,
-    /// Additional user-approved directories available to this bot.
+    /// Additional user-approved directories available to this bot (legacy/UI mirror).
     pub allowed_folders: Vec<String>,
+    /// Explicit per-directory rights. Legacy paths are migrated as read-only.
+    pub folder_grants: Vec<FolderGrant>,
     pub instructions: SharedString,
     pub tokens: u64,
     /// Last context-window limit the runtime reported for this bot's
@@ -594,6 +690,160 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folder_grant_distinguishes_read_and_write_and_rejects_outside_paths() {
+        let root = std::env::temp_dir().join(format!("aucteris-grant-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("aucteris-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&root.join("inside"), "x").unwrap();
+        std::fs::write(&outside, "x").unwrap();
+        let grant = FolderGrant::read_only(root.to_string_lossy().into_owned());
+        assert!(grant.permits(&root.join("inside"), false));
+        assert!(!grant.permits(&root.join("inside"), true));
+        assert!(!grant.permits(&outside, false));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(outside);
+    }
+
+    fn grant_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("aucteris-grant-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn grant_matrix_distinguishes_read_only_write_only_and_full_access() {
+        let root = grant_dir("matrix");
+        std::fs::write(root.join("inside.txt"), "x").unwrap();
+        let inside = root.join("inside.txt");
+        let outside =
+            std::env::temp_dir().join(format!("aucteris-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, "x").unwrap();
+
+        let read_only = FolderGrant::read_only(root.to_string_lossy().into_owned());
+        assert!(read_only.permits(&inside, false));
+        assert!(!read_only.permits(&inside, true));
+
+        let write_only = FolderGrant {
+            path: root.to_string_lossy().into_owned(),
+            read: false,
+            write: true,
+        };
+        assert!(!write_only.permits(&inside, false));
+        assert!(write_only.permits(&inside, true));
+
+        let full = FolderGrant {
+            path: root.to_string_lossy().into_owned(),
+            read: true,
+            write: true,
+        };
+        assert!(full.permits(&inside, false));
+        assert!(full.permits(&inside, true));
+        assert!(!full.permits(&outside, false));
+        assert!(!full.permits(&outside, true));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(outside);
+    }
+
+    #[test]
+    fn grant_allows_creating_new_paths_inside_but_not_outside() {
+        let root = grant_dir("create");
+        let grant = FolderGrant {
+            path: root.to_string_lossy().into_owned(),
+            read: true,
+            write: true,
+        };
+
+        assert!(grant.permits(&root.join("new.txt"), true));
+        assert!(grant.permits(&root.join("nested/deeper/new.txt"), true));
+        assert!(!grant.permits(&root.join("../escape.txt"), true));
+        assert!(!grant.permits(std::path::Path::new("relative/new.txt"), true));
+        // Containment, not existence: a read of a missing path fails on its
+        // own, but the grant still covers where it points.
+        assert!(grant.permits(&root.join("new.txt"), false));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grant_refuses_symlink_escape() {
+        let root = grant_dir("symlink");
+        let outside = grant_dir("symlink-outside");
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let grant = FolderGrant {
+            path: root.to_string_lossy().into_owned(),
+            read: true,
+            write: true,
+        };
+
+        assert!(!grant.permits(&root.join("link/secret.txt"), false));
+        assert!(!grant.permits(&root.join("link/new.txt"), true));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn grants_are_additive_and_order_independent() {
+        let parent = grant_dir("overlap-parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("file.txt"), "x").unwrap();
+        std::fs::write(parent.join("root.txt"), "x").unwrap();
+        let read_parent = FolderGrant::read_only(parent.to_string_lossy().into_owned());
+        let write_child = FolderGrant {
+            path: child.to_string_lossy().into_owned(),
+            read: true,
+            write: true,
+        };
+        let grants = [read_parent.clone(), write_child.clone()];
+
+        assert!(authorize(&grants, &child.join("file.txt"), true));
+        assert!(authorize(&grants, &parent.join("root.txt"), true) == false);
+        assert!(authorize(&grants, &parent.join("root.txt"), false));
+        assert!(authorize(
+            &[write_child, read_parent],
+            &child.join("file.txt"),
+            true
+        ));
+        assert!(!authorize(&[], &child.join("file.txt"), false));
+
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn one_shot_allows_never_persist_a_folder_grant() {
+        assert!(grant_from_choice(&PermissionChoice::Allow, "/tmp/folder").is_none());
+        assert!(grant_from_choice(&PermissionChoice::Deny, "/tmp/folder").is_none());
+
+        let persistent = grant_from_choice(
+            &PermissionChoice::AllowAlways {
+                scope: aucteris_harness::protocol::Scope::Chat,
+            },
+            "/tmp/folder",
+        )
+        .expect("an always-scoped allow persists a grant");
+        assert_eq!(persistent.path, "/tmp/folder");
+        assert!(persistent.read);
+        assert!(!persistent.write);
+    }
+
+    #[test]
+    fn grant_with_missing_root_denies_everything() {
+        let missing =
+            std::env::temp_dir().join(format!("aucteris-missing-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let grant = FolderGrant {
+            path: missing.to_string_lossy().into_owned(),
+            read: true,
+            write: true,
+        };
+        assert!(!grant.permits(std::path::Path::new("/tmp/whatever"), false));
+    }
     #[test]
     fn finishing_a_tool_marks_it_done_without_failure() {
         let mut message = reply_with_running_tool();

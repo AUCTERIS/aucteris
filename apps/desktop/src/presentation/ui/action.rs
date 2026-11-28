@@ -10,7 +10,7 @@ use gpui::Context;
 use crate::domain::model::{AppearancePreference, Mode};
 use crate::presentation::ui::dialog::{BotFormSubmission, PickerHost};
 use crate::presentation::ui::shell::{ContextTarget, Shell};
-use aucteris_harness::komet_proto::SandboxLevel;
+use aucteris_harness::protocol::SandboxLevel;
 
 /// Every user intent that changes what the workspace holds or shows.
 #[derive(Debug)]
@@ -74,6 +74,12 @@ pub enum UiAction {
     RemoveAllowedFolder {
         bot: u32,
         index: usize,
+    },
+    SetFolderRights {
+        bot: u32,
+        index: usize,
+        read: bool,
+        write: bool,
     },
     SetBotSandbox {
         bot: u32,
@@ -226,10 +232,15 @@ impl Shell {
             }
             UiAction::DeleteContextTarget(target) => self.delete_context_target(target, cx),
             UiAction::AddAllowedFolder { bot, path } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
                 if let Some(bot) = self.workspace.bot_mut(bot)
-                    && !bot.allowed_folders.contains(&path)
+                    && !bot.folder_grants.iter().any(|grant| grant.path == path)
                 {
-                    bot.allowed_folders.push(path);
+                    bot.allowed_folders.push(path.clone());
+                    bot.folder_grants
+                        .push(crate::domain::model::FolderGrant::read_only(path));
                     cx.notify();
                 }
             }
@@ -238,13 +249,34 @@ impl Shell {
                     self.stop_run_without_persist(cx);
                 }
                 if let Some(bot) = self.workspace.bot_mut(bot)
-                    && index < bot.allowed_folders.len()
+                    && index < bot.folder_grants.len()
                 {
-                    bot.allowed_folders.remove(index);
+                    let removed = bot.folder_grants.remove(index);
+                    bot.allowed_folders.retain(|path| path != &removed.path);
+                    cx.notify();
+                }
+            }
+            UiAction::SetFolderRights {
+                bot,
+                index,
+                read,
+                write,
+            } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
+                if let Some(bot) = self.workspace.bot_mut(bot)
+                    && let Some(grant) = bot.folder_grants.get_mut(index)
+                {
+                    grant.read = read;
+                    grant.write = write;
                     cx.notify();
                 }
             }
             UiAction::SetBotSandbox { bot, sandbox } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
                 if let Some(bot) = self.workspace.bot_mut(bot) {
                     bot.sandbox = sandbox;
                 }

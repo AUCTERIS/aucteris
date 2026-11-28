@@ -142,7 +142,7 @@ impl RuntimeAdapter for CodexAdapter {
                 "runtime sandbox alone: writes confined to workspace+/tmp; reads NOT confined — engine bwrap sandbox adds fs-ro confinement when available".into(),
                 "network egress blocked under workspace-write for tool calls (measured codex-cli 0.166.0); agent API egress stays open".into(),
                 "user-site packages (~/.local/lib/python*) are invisible inside the engine sandbox".into(),
-                "tool calls are not mediated by Aucteris".into(),
+                "tool calls are not mediated by Octelis".into(),
                 "approval policy 'never' assumed via exec mode; verify per-version".into(),
             ],
         }
