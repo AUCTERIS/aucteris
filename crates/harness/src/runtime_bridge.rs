@@ -32,6 +32,9 @@ pub fn driver_harness(runtime: &str) -> Option<Arc<dyn Harness>> {
         "opencode" => Some(Arc::new(AcpHarness::opencode())),
         "devin" => Some(Arc::new(AcpHarness::devin())),
         "grok" => Some(Arc::new(AcpHarness::grok())),
+        "cline" => Some(Arc::new(AcpHarness::cline())),
+        "copilot" => Some(Arc::new(AcpHarness::copilot())),
+        "hermes" => Some(Arc::new(AcpHarness::hermes())),
         _ => None,
     }
 }
@@ -197,6 +200,9 @@ fn local_event(event: kp::AgentEvent) -> Option<BackendEvent> {
                 limit: stats.context_limit,
             }
         }
+        kp::AgentEvent::ContextCompaction { status, .. } => BackendEvent::Compaction {
+            status: format!("{status:?}"),
+        },
         kp::AgentEvent::Error { message, .. } => BackendEvent::Error { message },
         kp::AgentEvent::Done {
             status,

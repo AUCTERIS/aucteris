@@ -595,6 +595,38 @@ impl Workspace {
 
     /// Refresh one chat's sidebar preview, whichever chat is selected. A run
     /// keeps writing to its own chat while the person looks elsewhere.
+    /// Copy a conversation up to (and including) one message into a new
+    /// chat. The branch gets a fresh session: the old runtime session would
+    /// otherwise replay turns the branch does not contain.
+    pub fn fork_from(&mut self, chat_index: usize, message_index: usize) -> Option<usize> {
+        let source = self.chats.get(chat_index)?;
+        if message_index >= source.messages.len() {
+            return None;
+        }
+        let mut messages = source.messages[..=message_index].to_vec();
+        if let Some(last) = messages.last_mut()
+            && last.streaming
+        {
+            last.finish_stream();
+            last.stopped = true;
+        }
+        let id = self.chats.iter().map(|chat| chat.id).max().unwrap_or(0) + 1;
+        let branch = Chat {
+            id,
+            pinned: false,
+            title: format!("{} · branche", source.title).into(),
+            bot: source.bot,
+            members: source.members.clone(),
+            messages,
+            preview: "Conversation branchée".into(),
+            time: timestamp_now(),
+            session_id: None,
+        };
+        self.chats.push(branch);
+        let index = self.chats.len() - 1;
+        self.select(index);
+        Some(index)
+    }
     pub fn replace_preview_for(&mut self, chat_id: u32) {
         let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) else {
             return;
@@ -903,5 +935,47 @@ mod tests {
             }
             other => panic!("expected a tool part, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fork_copies_only_the_prefix_and_starts_a_fresh_session() {
+        let mut workspace = Workspace::empty();
+        let text = |author, body: &str| Message {
+            author,
+            bot: None,
+            parts: vec![Part::Text(body.to_string())],
+            time: "now".into(),
+            streaming: false,
+            duration_ms: None,
+            started_at: None,
+            activity_expanded: false,
+            stopped: false,
+            steered: false,
+        };
+        workspace.chats.push(Chat {
+            id: 7,
+            pinned: false,
+            title: "Original".into(),
+            bot: Some(1),
+            members: Vec::new(),
+            messages: vec![
+                text(Author::You, "first"),
+                text(Author::Bot, "reply"),
+                text(Author::You, "later"),
+            ],
+            preview: "later".into(),
+            time: "now".into(),
+            session_id: Some("session-7".into()),
+        });
+
+        let index = workspace.fork_from(0, 1).expect("branch is created");
+        assert_eq!(index, 1);
+        assert_eq!(workspace.selected, 1);
+        assert_eq!(workspace.chats[1].messages.len(), 2);
+        assert_eq!(workspace.chats[1].messages[1].text(), "reply");
+        assert_eq!(workspace.chats[1].session_id, None);
+        assert_eq!(workspace.chats[0].messages.len(), 3);
+        assert!(workspace.chats[1].title.contains("branche"));
+        assert!(workspace.fork_from(0, 99).is_none());
     }
 }

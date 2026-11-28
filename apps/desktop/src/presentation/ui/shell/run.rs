@@ -586,6 +586,21 @@ impl Shell {
                     bot.context_limit = Some(limit);
                 }
             }
+            Action::Compaction(status) => {
+                let label = match status.as_str() {
+                    "InProgress" => "Compacting context…",
+                    "Completed" => "Context compacted",
+                    "Failed" => "Context compaction failed",
+                    "Cancelled" => "Context compaction cancelled",
+                    _ => "Compacting context…",
+                };
+                self.status = Some(label.into());
+                if let Some(bot) = bot_id.and_then(|id| self.workspace.bot_mut(id)) {
+                    bot.activity = label.into();
+                }
+                cx.notify();
+                return;
+            }
         }
         self.refresh_run_preview();
         if self.running_here() {

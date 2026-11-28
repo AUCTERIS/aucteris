@@ -93,6 +93,9 @@ impl Shell {
                     .into_any_element(),
             );
         }
+        if !message.streaming {
+            body.push(self.fork_message_button(theme, cx, message_index));
+        }
         if message.stopped {
             body.push(
                 div()

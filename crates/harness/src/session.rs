@@ -91,6 +91,8 @@ pub enum Action {
     ContextWindow {
         limit: u64,
     },
+    /// The runtime started, finished or failed a context compaction.
+    Compaction(String),
 }
 
 /// The komet driver behind a stored runtime id, or `None` when the CLI has
@@ -430,6 +432,7 @@ fn emit(
             context_limit,
         }),
         BackendEvent::ContextWindow { limit } => Some(Action::ContextWindow { limit }),
+        BackendEvent::Compaction { status } => Some(Action::Compaction(status)),
         BackendEvent::Error { message } => Some(Action::Error(message)),
         BackendEvent::Done {
             status,

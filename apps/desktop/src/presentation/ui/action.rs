@@ -87,6 +87,10 @@ pub enum UiAction {
         bot: u32,
         id: u32,
     },
+    ForkChat {
+        chat: u32,
+        message: usize,
+    },
     SetFolderRights {
         bot: u32,
         index: usize,
@@ -255,6 +259,17 @@ impl Shell {
                         .push(crate::domain::model::FolderGrant::read_only(path));
                     cx.notify();
                 }
+            }
+            UiAction::ForkChat { chat, message } => {
+                if let Some(index) = self.workspace.chats.iter().position(|item| item.id == chat)
+                    && self.workspace.fork_from(index, message).is_some()
+                {
+                    self.searching = false;
+                    self.search.clear();
+                    self.scroll.scroll_to_bottom();
+                }
+                self.persist_workspace();
+                cx.notify();
             }
             UiAction::PauseQueuedRun { bot, id } => {
                 if let Some(item) = self

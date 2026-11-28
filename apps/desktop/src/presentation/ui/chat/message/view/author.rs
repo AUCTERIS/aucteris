@@ -135,8 +135,47 @@ impl Shell {
                     .when(!message.text().is_empty(), |this| {
                         this.child(message.text())
                     })
-                    .children(attachments),
+                    .children(attachments)
+                    .child(
+                        div()
+                            .pt(px(metrics::PX_2))
+                            .flex()
+                            .justify_end()
+                            .child(self.fork_message_button(theme, cx, message_index)),
+                    ),
             )
+            .into_any_element()
+    }
+
+    /// "Brancher": copy the conversation up to this message into a new chat.
+    pub(super) fn fork_message_button(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        message_index: usize,
+    ) -> AnyElement {
+        let chat = self.workspace.chat().id;
+        div()
+            .id(("fork-message", message_index))
+            .h(px(metrics::CONTROL_XS))
+            .px(px(metrics::SPACE_2))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_wash()))
+            .text_size(px(typo::TINY))
+            .text_color(theme.ink_tertiary)
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.dispatch(
+                    crate::presentation::ui::action::UiAction::ForkChat {
+                        chat,
+                        message: message_index,
+                    },
+                    cx,
+                )
+            }))
+            .child("Brancher")
             .into_any_element()
     }
 

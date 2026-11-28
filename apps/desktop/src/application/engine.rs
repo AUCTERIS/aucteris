@@ -19,7 +19,7 @@ pub struct AgentCli {
     pub icon: &'static str,
 }
 
-pub const SUPPORTED: [AgentCli; 6] = [
+pub const SUPPORTED: [AgentCli; 9] = [
     AgentCli {
         id: "claude-code",
         label: "Claude Code",
@@ -60,6 +60,27 @@ pub const SUPPORTED: [AgentCli; 6] = [
         label: "Grok CLI",
         executable: "grok",
         provider: "xAI",
+        icon: "bot",
+    },
+    AgentCli {
+        id: "cline",
+        label: "Cline",
+        executable: "cline",
+        provider: "Cline",
+        icon: "bot",
+    },
+    AgentCli {
+        id: "copilot",
+        label: "GitHub Copilot",
+        executable: "copilot",
+        provider: "GitHub",
+        icon: "bot",
+    },
+    AgentCli {
+        id: "hermes",
+        label: "Hermes",
+        executable: "hermes",
+        provider: "Nous Research",
         icon: "bot",
     },
 ];

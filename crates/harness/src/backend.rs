@@ -112,6 +112,10 @@ pub enum BackendEvent {
     ContextWindow {
         limit: u64,
     },
+    /// The runtime is compacting (or finished compacting) its own context.
+    Compaction {
+        status: String,
+    },
     Error {
         message: String,
     },
