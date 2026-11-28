@@ -142,7 +142,7 @@ impl Shell {
             }
         })
         .detach();
-        Self {
+        let mut shell = Self {
             workspace,
             engine,
             storage,
@@ -177,7 +177,13 @@ impl Shell {
             status: None,
             free_text_question: None,
             focus_pending: true,
+        };
+        // A queue survives restarts. Resume its oldest runnable turn once the
+        // shell exists; a paused turn waits for the person.
+        if !shell.workspace.queue.is_empty() {
+            shell.start_next_queued(cx);
         }
+        shell
     }
 
     pub(crate) fn persist_workspace(&self) {

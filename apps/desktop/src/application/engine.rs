@@ -308,9 +308,33 @@ pub struct BotRunConfig {
     pub folder: String,
     pub folder_grants: Vec<crate::domain::model::FolderGrant>,
     pub instructions: String,
+    /// Absolute paths the person attached to this turn.
+    pub attachments: Vec<String>,
     /// Harness-native session id from the chat's previous turn.
     pub resume: Option<String>,
     pub sandbox: SandboxLevel,
+}
+
+/// Absolute, existing, de-duplicated attachment paths.
+///
+/// The picker already stores absolute paths, but a file can disappear or a
+/// chat can be restored on another machine. Dropping the missing entry is
+/// better than failing the whole run; the prompt still names it.
+pub(crate) fn canonical_attachments(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let value = path.to_string_lossy().into_owned();
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
 }
 
 impl Engine {
@@ -580,7 +604,7 @@ impl Engine {
             // harness in its approval mode so the card can gate the call.
             auto_approve: !Self::requires_approval(bot.sandbox),
             resume: bot.resume.clone(),
-            attachments: Vec::new(),
+            attachments: canonical_attachments(&bot.attachments),
             worktree: None,
             permission_timeout_ms: None,
             use_mcp: false,
@@ -676,5 +700,23 @@ mod tests {
                 cli.id
             ));
         }
+    }
+
+    #[test]
+    fn attachments_are_canonicalized_deduplicated_and_missing_paths_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let missing = dir.path().join("gone.txt");
+
+        let raw = vec![
+            file.to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        ];
+        let paths = canonical_attachments(&raw);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], file.canonicalize().unwrap().to_string_lossy());
     }
 }

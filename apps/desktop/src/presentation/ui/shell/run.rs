@@ -10,13 +10,13 @@ use aucteris_harness::protocol::{PermissionChoice, PermissionKind};
 use super::Shell;
 use super::{is_deny, permission_label};
 use crate::application::engine::{self, Action, EngineEvent};
-use crate::domain::model::{self, Author, Message, Part, Presence};
+use crate::domain::model::{self, Author, Message, Part, Presence, QueuedRun};
 
 impl Shell {
     // ---- the run ---------------------------------------------------------
 
     /// Send the composer's contents to whoever should answer.
-    pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let draft_text = self.draft.trim().to_string();
         let attachments = self
             .draft_attachments
@@ -43,7 +43,7 @@ impl Shell {
                     .join("\n")
             )
         };
-        let mut user_parts = vec![Part::Text(user_text)];
+        let mut user_parts = vec![Part::Text(user_text.clone())];
         user_parts.extend(
             attachments
                 .iter()
@@ -60,46 +60,33 @@ impl Shell {
             return;
         }
         // A live run that supports steering takes the prompt as an injection
-        // into the same turn instead of starting a new one.
+        // into the same turn. Otherwise the turn waits in the bot's FIFO
+        // instead of being rejected: only one run is live at a time.
         if self.running() {
             let chat_id = self.workspace.chat().id;
-            if self.run_chat == Some(chat_id) {
-                if self.engine.can_steer(chat_id) && self.engine.steer(chat_id, prompt.clone()) {
-                    self.clear_draft();
-                    self.workspace.chat_mut().messages.push(Message {
-                        author: Author::You,
-                        bot: None,
-                        parts: user_parts.clone(),
-                        time: model::timestamp_now(),
-                        streaming: false,
-                        duration_ms: None,
-                        started_at: None,
-                        activity_expanded: false,
-                        stopped: false,
-                    });
-                    self.workspace.replace_last_preview();
-                    cx.notify();
-                }
-            } else {
-                // One run at a time: say why this chat cannot start another,
-                // and keep the draft so it can be sent once the run stops.
+            if self.run_chat == Some(chat_id)
+                && self.engine.can_steer(chat_id)
+                && self.engine.steer(chat_id, prompt.clone())
+            {
+                self.clear_draft();
                 self.workspace.chat_mut().messages.push(Message {
-                    author: Author::System,
+                    author: Author::You,
                     bot: None,
-                    parts: vec![Part::Text(
-                        "Another chat is still running. Stop it before sending here.".to_string(),
-                    )],
+                    parts: user_parts.clone(),
                     time: model::timestamp_now(),
                     streaming: false,
                     duration_ms: None,
                     started_at: None,
                     activity_expanded: false,
                     stopped: false,
+                    steered: true,
                 });
                 self.workspace.replace_last_preview();
-                self.persist_workspace();
-                self.scroll.scroll_to_bottom();
                 cx.notify();
+            } else if let Some(bot_id) = self.workspace.responder() {
+                self.enqueue_turn(chat_id, bot_id, prompt, user_text, attachments, cx);
+                self.clear_draft();
+                self.persist_workspace();
             }
             return;
         }
@@ -116,14 +103,42 @@ impl Shell {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             });
             self.workspace.replace_last_preview();
             self.persist_workspace();
             cx.notify();
             return;
         };
+        let chat_id = self.workspace.chat().id;
+        self.clear_draft();
+        self.start_run(chat_id, bot_id, prompt, attachments, user_parts, cx);
+    }
+    /// Start one turn in `chat_id`. Selection follows the run so the reply
+    /// is visible; queued turns reuse this path unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn start_run(
+        &mut self,
+        chat_id: u32,
+        bot_id: u32,
+        prompt: String,
+        attachments: Vec<String>,
+        user_parts: Vec<Part>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self
+            .workspace
+            .chats
+            .iter()
+            .position(|chat| chat.id == chat_id)
+        else {
+            return false;
+        };
+        self.stash_draft();
+        self.workspace.selected = index;
+        self.restore_draft();
         let Some(bot) = self.workspace.bot(bot_id) else {
-            return;
+            return false;
         };
         let run_config = engine::BotRunConfig {
             bot_id: bot.id,
@@ -131,7 +146,8 @@ impl Shell {
             folder: bot.folder.to_string(),
             folder_grants: bot.folder_grants.clone(),
             instructions: bot.instructions.to_string(),
-            resume: self.workspace.chat().session_id.clone(),
+            attachments: attachments.clone(),
+            resume: self.workspace.chats[index].session_id.clone(),
             sandbox: bot.sandbox,
         };
         let bot_id = bot.id;
@@ -149,14 +165,14 @@ impl Shell {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             });
             self.workspace.replace_last_preview();
             self.persist_workspace();
             cx.notify();
-            return;
+            return false;
         }
 
-        self.clear_draft();
         let chat = self.workspace.chat_mut();
         chat.messages.push(Message {
             author: Author::You,
@@ -168,6 +184,7 @@ impl Shell {
             started_at: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         });
         chat.messages.push(Message {
             author: Author::Bot,
@@ -179,6 +196,7 @@ impl Shell {
             started_at: Some(std::time::Instant::now()),
             activity_expanded: false,
             stopped: false,
+            steered: false,
         });
         if let Some(bot) = self.workspace.bot_mut(bot_id) {
             bot.presence = Presence::Working;
@@ -187,7 +205,7 @@ impl Shell {
         self.workspace.replace_last_preview();
         self.status = Some("Starting…".into());
         self.run_bot = Some(bot_id);
-        self.run_chat = Some(self.workspace.chat().id);
+        self.run_chat = Some(chat_id);
         // Any previous run's consumer is cancelled by dropping its task
         // handle; only one run is ever live, so this is just belt-and-braces.
         self.run_task = None;
@@ -195,11 +213,10 @@ impl Shell {
         self.persist_workspace();
 
         let engine = Arc::clone(&self.engine);
-        let chat_id = self.workspace.chat().id;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         std::thread::spawn(move || engine.run_prompt(chat_id, run_config, prompt, sender));
 
-        self.run_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.run_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let applied = this.update(cx, |shell, cx| {
                     match event {
@@ -310,6 +327,99 @@ impl Shell {
             }
         }));
         cx.notify();
+        true
+    }
+
+    /// Accept a turn while the bot is busy. The note goes to the chat that
+    /// accepted it; the turn itself starts later, untouched.
+    fn enqueue_turn(
+        &mut self,
+        chat_id: u32,
+        bot_id: u32,
+        prompt: String,
+        text: String,
+        attachments: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self
+            .workspace
+            .queue
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let owner = self
+            .run_chat
+            .and_then(|id| self.workspace.chats.iter().find(|chat| chat.id == id))
+            .map(|chat| chat.title.to_string())
+            .unwrap_or_else(|| "another chat".to_string());
+        let name = self
+            .workspace
+            .bot(bot_id)
+            .map(|bot| bot.name.to_string())
+            .unwrap_or_else(|| "this bot".to_string());
+        self.workspace.queue.push(QueuedRun {
+            id,
+            bot: bot_id,
+            chat: chat_id,
+            prompt,
+            text,
+            attachments,
+            paused: false,
+            created_at: model::timestamp_now().to_string(),
+        });
+        if let Some(chat) = self
+            .workspace
+            .chats
+            .iter_mut()
+            .find(|chat| chat.id == chat_id)
+        {
+            chat.messages.push(Message {
+                author: Author::System,
+                bot: None,
+                parts: vec![Part::Text(format!(
+                    "Queued for {name}: the run in “{owner}” is still active. This turn starts automatically when it finishes."
+                ))],
+                time: model::timestamp_now(),
+                streaming: false,
+                duration_ms: None,
+                started_at: None,
+                activity_expanded: false,
+                stopped: false,
+                steered: false,
+            });
+        }
+        self.workspace.replace_preview_for(chat_id);
+        cx.notify();
+    }
+
+    /// Pop the oldest non-paused turn and start it. Called when a run ends
+    /// naturally; a stopped run leaves the queue for an explicit resume.
+    pub(crate) fn start_next_queued(&mut self, cx: &mut Context<Self>) {
+        while self.run_chat.is_none() {
+            let Some(position) = self.workspace.queue.iter().position(|item| !item.paused) else {
+                return;
+            };
+            let item = self.workspace.queue.remove(position);
+            let mut parts = vec![Part::Text(item.text.clone())];
+            parts.extend(
+                item.attachments
+                    .iter()
+                    .cloned()
+                    .map(|path| Part::Attachment { path }),
+            );
+            if self.start_run(
+                item.chat,
+                item.bot,
+                item.prompt,
+                item.attachments,
+                parts,
+                cx,
+            ) {
+                return;
+            }
+        }
     }
 
     /// Attach a card (approval, question) to the reply being streamed.
@@ -501,6 +611,7 @@ impl Shell {
         self.free_text_question = None;
         self.close_cards();
         self.status = None;
+        self.start_next_queued(cx);
         self.persist_workspace();
         cx.notify();
     }
@@ -527,6 +638,7 @@ impl Shell {
         self.free_text_question = None;
         self.close_cards();
         self.status = None;
+        self.start_next_queued(cx);
         self.persist_workspace();
         cx.notify();
     }

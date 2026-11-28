@@ -123,6 +123,15 @@ impl Shell {
                     .text_size(px(typo::BUBBLE))
                     .line_height(px(typo::BUBBLE_LINE))
                     .text_color(theme.on_user_plate)
+                    .when(message.steered, |this| {
+                        this.child(
+                            div()
+                                .pb(px(metrics::PX_2))
+                                .text_size(px(typo::TINY))
+                                .opacity(0.7)
+                                .child("Steered"),
+                        )
+                    })
                     .when(!message.text().is_empty(), |this| {
                         this.child(message.text())
                     })

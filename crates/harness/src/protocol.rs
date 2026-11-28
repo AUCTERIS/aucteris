@@ -478,6 +478,7 @@ mod tests {
             cwd: "/workspace".into(),
             sandbox: SandboxLevel::WorkspaceWrite,
             sandbox_options: Some(SandboxOptions::from_level(SandboxLevel::WorkspaceWrite)),
+            attachments: vec!["/workspace/note.txt".into()],
             ..Default::default()
         };
         let bridged = local.into_runtime().unwrap();
@@ -488,5 +489,6 @@ mod tests {
             aucteris_runtime_proto::SandboxLevel::WorkspaceWrite
         );
         assert!(bridged.harness.is_none());
+        assert_eq!(bridged.attachments, ["/workspace/note.txt"]);
     }
 }

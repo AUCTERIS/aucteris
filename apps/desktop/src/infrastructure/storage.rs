@@ -2,7 +2,7 @@
 
 use crate::domain::model::{
     AppearancePreference, Author, Bot, Chat, FolderGrant, MascotShape, Message, Mode, Part,
-    Presence, Settings, Workspace,
+    Presence, QueuedRun, Settings, Workspace,
 };
 use aucteris_harness::protocol::{PermissionChoice, SandboxLevel};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ struct PersistedWorkspace {
     /// persisted: those load as `Settings::default()`.
     #[serde(default)]
     settings: PersistedSettings,
+    /// Turns accepted while a run was busy. Absent in older files.
+    #[serde(default)]
+    queue: Vec<QueuedRun>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -134,6 +137,9 @@ struct PersistedMessage {
     #[serde(default)]
     activity_expanded: bool,
     stopped: bool,
+    /// Absent in files written before steering was marked.
+    #[serde(default)]
+    steered: bool,
 }
 
 /// Serializable mirror of [`Part`]. `Part::Tool::icon` is a `&'static str`
@@ -314,6 +320,7 @@ impl PersistedWorkspace {
             tokens_used: workspace.tokens_used,
             tokens_cap: workspace.tokens_cap,
             settings: PersistedSettings::from(settings),
+            queue: workspace.queue.clone(),
         }
     }
 }
@@ -396,6 +403,7 @@ impl From<PersistedWorkspace> for Workspace {
             selected,
             tokens_used: value.tokens_used,
             tokens_cap: value.tokens_cap,
+            queue: value.queue,
         }
     }
 }
@@ -444,13 +452,25 @@ impl From<&Chat> for PersistedChat {
 
 impl From<PersistedChat> for Chat {
     fn from(chat: PersistedChat) -> Self {
+        let mut messages: Vec<Message> = chat.messages.into_iter().map(Message::from).collect();
+        // A run is never persisted as live: an empty trailing bot message is
+        // the placeholder left by a crash. Mark it instead of showing a
+        // forever-empty reply.
+        if let Some(last) = messages.last_mut()
+            && last.author == Author::Bot
+            && last.parts.is_empty()
+        {
+            last.parts
+                .push(Part::Text("Interrupted by restart.".to_string()));
+            last.stopped = true;
+        }
         Self {
             id: chat.id,
             pinned: chat.pinned,
             title: chat.title.into(),
             bot: chat.bot,
             members: chat.members,
-            messages: chat.messages.into_iter().map(Message::from).collect(),
+            messages,
             preview: chat.preview.into(),
             time: chat.time.into(),
             session_id: chat.session_id,
@@ -488,6 +508,7 @@ impl From<&Message> for PersistedMessage {
             duration_ms: message.duration_ms,
             activity_expanded: message.activity_expanded,
             stopped: message.stopped,
+            steered: message.steered,
         }
     }
 }
@@ -729,6 +750,7 @@ impl From<PersistedMessage> for Message {
             started_at: None,
             activity_expanded: message.activity_expanded,
             stopped: message.stopped,
+            steered: message.steered,
         }
     }
 }
@@ -809,6 +831,7 @@ mod tests {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             }],
             preview: "preview".into(),
             time: "now".into(),
@@ -816,6 +839,74 @@ mod tests {
         });
         workspace.selected = 0;
         workspace
+    }
+
+    #[test]
+    fn empty_trailing_bot_reply_is_marked_interrupted_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let workspace = workspace_with_parts(Vec::new());
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        let last = loaded.chats[0].messages.last().unwrap();
+        assert!(last.stopped);
+        assert_eq!(last.text(), "Interrupted by restart.");
+    }
+
+    #[test]
+    fn queued_turns_survive_a_restart_in_order_with_their_pause_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = workspace_with_parts(Vec::new());
+        workspace.queue = vec![
+            QueuedRun {
+                id: 1,
+                bot: 1,
+                chat: 1,
+                prompt: "first".into(),
+                text: "first".into(),
+                attachments: Vec::new(),
+                paused: false,
+                created_at: "now".into(),
+            },
+            QueuedRun {
+                id: 2,
+                bot: 1,
+                chat: 1,
+                prompt: "second".into(),
+                text: "second".into(),
+                attachments: vec!["/tmp/note.txt".into()],
+                paused: true,
+                created_at: "now".into(),
+            },
+        ];
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        assert_eq!(loaded.queue, workspace.queue);
+        assert_eq!(loaded.queue[0].id, 1);
+        assert!(loaded.queue[1].paused);
+    }
+
+    #[test]
+    fn steering_marker_survives_storage_and_old_files_default_to_false() {
+        let mut message = workspace_with_parts(vec![Part::Text("hi".into())])
+            .chats
+            .remove(0)
+            .messages
+            .remove(0);
+        message.steered = true;
+        let persisted = PersistedMessage::from(&message);
+        let back = Message::from(persisted);
+        assert!(back.steered);
+
+        let old = r#"{
+            "author": "you",
+            "text": "hi",
+            "time": "now",
+            "stopped": false
+        }"#;
+        let decoded: PersistedMessage = serde_json::from_str(old).unwrap();
+        assert!(!decoded.steered);
     }
 
     fn all_parts() -> Vec<Part> {
@@ -1075,6 +1166,7 @@ mod tests {
             duration_ms: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         };
         let message = Message::from(message);
         assert!(message.parts.is_empty());

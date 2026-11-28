@@ -75,6 +75,18 @@ pub enum UiAction {
         bot: u32,
         index: usize,
     },
+    PauseQueuedRun {
+        bot: u32,
+        id: u32,
+    },
+    ResumeQueuedRun {
+        bot: u32,
+        id: u32,
+    },
+    CancelQueuedRun {
+        bot: u32,
+        id: u32,
+    },
     SetFolderRights {
         bot: u32,
         index: usize,
@@ -243,6 +255,40 @@ impl Shell {
                         .push(crate::domain::model::FolderGrant::read_only(path));
                     cx.notify();
                 }
+            }
+            UiAction::PauseQueuedRun { bot, id } => {
+                if let Some(item) = self
+                    .workspace
+                    .queue
+                    .iter_mut()
+                    .find(|item| item.id == id && item.bot == bot)
+                {
+                    item.paused = true;
+                }
+                self.persist_workspace();
+                cx.notify();
+            }
+            UiAction::ResumeQueuedRun { bot, id } => {
+                if let Some(item) = self
+                    .workspace
+                    .queue
+                    .iter_mut()
+                    .find(|item| item.id == id && item.bot == bot)
+                {
+                    item.paused = false;
+                }
+                if self.run_chat.is_none() {
+                    self.start_next_queued(cx);
+                }
+                self.persist_workspace();
+                cx.notify();
+            }
+            UiAction::CancelQueuedRun { bot, id } => {
+                self.workspace
+                    .queue
+                    .retain(|item| !(item.id == id && item.bot == bot));
+                self.persist_workspace();
+                cx.notify();
             }
             UiAction::RemoveAllowedFolder { bot, index } => {
                 if self.run_bot == Some(bot) {

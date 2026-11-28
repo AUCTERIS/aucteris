@@ -355,6 +355,8 @@ pub struct Message {
     pub activity_expanded: bool,
     /// Set when the person stopped the run mid-answer.
     pub stopped: bool,
+    /// Set when this line was injected into a run already in flight.
+    pub steered: bool,
 }
 
 impl Message {
@@ -497,9 +499,28 @@ impl Chat {
 }
 
 /// Everything the app knows. One of these lives in the shell.
+/// A turn accepted while the bot is busy, waiting for its FIFO slot.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedRun {
+    pub id: u32,
+    pub bot: u32,
+    pub chat: u32,
+    /// Full prompt handed to the runtime (user text + attachment refs).
+    pub prompt: String,
+    /// The person's text, shown in the transcript when the turn starts.
+    pub text: String,
+    pub attachments: Vec<String>,
+    /// Paused items keep their position but are skipped by the drain.
+    #[serde(default)]
+    pub paused: bool,
+    pub created_at: String,
+}
+
 pub struct Workspace {
     pub bots: Vec<Bot>,
     pub chats: Vec<Chat>,
+    /// Per-bot FIFO of accepted-but-not-started turns, in arrival order.
+    pub queue: Vec<QueuedRun>,
     pub selected: usize,
     pub tokens_used: u64,
     pub tokens_cap: u64,
@@ -594,6 +615,7 @@ impl Workspace {
         Self {
             bots: Vec::new(),
             chats: Vec::new(),
+            queue: Vec::new(),
             selected: 0,
             tokens_used: 0,
             // 0 = unknown until a runtime reports its model's window;
@@ -687,6 +709,7 @@ mod tests {
             started_at: Some(Instant::now()),
             activity_expanded: false,
             stopped: false,
+            steered: false,
         }
     }
 

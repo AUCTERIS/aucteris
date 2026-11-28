@@ -523,6 +523,116 @@ impl Shell {
             },
         );
 
+        let queue_rows: Vec<AnyElement> = self
+            .workspace
+            .queue
+            .iter()
+            .filter(|item| item.bot == bot_id)
+            .map(|item| {
+                let title = self
+                    .workspace
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == item.chat)
+                    .map(|chat| chat.title.to_string())
+                    .unwrap_or_else(|| "Chat supprimé".to_string());
+                let id = item.id;
+                let paused = item.paused;
+                let toggle_label = if paused { "Reprendre" } else { "Pause" };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .child(format!(
+                                "{title}  ·  {}",
+                                if paused { "en pause" } else { "en attente" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("queue-toggle", id as usize))
+                            .h(px(metrics::CONTROL_SM))
+                            .px(px(metrics::SPACE_2))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metrics::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.hover_wash()))
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let action = if paused {
+                                    crate::presentation::ui::action::UiAction::ResumeQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                } else {
+                                    crate::presentation::ui::action::UiAction::PauseQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                };
+                                this.dispatch(action, cx)
+                            }))
+                            .child(toggle_label),
+                    )
+                    .child(widgets::icon_button(
+                        ("cancel-queued", id as usize),
+                        "x",
+                        "Cancel queued turn",
+                        theme,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.dispatch(
+                                crate::presentation::ui::action::UiAction::CancelQueuedRun {
+                                    bot: bot_id,
+                                    id,
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let active_run = self.run_chat.and_then(|id| {
+            self.workspace
+                .chats
+                .iter()
+                .find(|chat| chat.id == id)
+                .map(|chat| chat.title.to_string())
+        });
+        let queue_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(widgets::section_label("File d'attente", theme))
+            .when_some(active_run, |this, title| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.success)
+                        .child(format!("Run actif : {title}")),
+                )
+            })
+            .children(queue_rows)
+            .when(
+                self.workspace.queue.iter().all(|item| item.bot != bot_id),
+                |this| {
+                    this.child(
+                        div()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child("Aucun tour en attente"),
+                    )
+                },
+            );
         let instructions = div()
             .p(px(metrics::SPACE_3))
             .rounded(px(metrics::RADIUS_CARD))
@@ -613,6 +723,7 @@ impl Shell {
                             .child(folder_row),
                     )
                     .child(allowed_section)
+                    .child(queue_section)
                     .child(
                         div()
                             .flex()
