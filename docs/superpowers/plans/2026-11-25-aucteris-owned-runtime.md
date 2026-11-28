@@ -210,3 +210,12 @@ Source repository: `/home/jomvick/Bureau/Kc_Folder/projet/komet`, HEAD `8b9e214f
   - `cargo tree --workspace | grep -ci komet` → 0; no manifest git/path Komet entry; `../komet` `git status --porcelain` empty.
 - [x] **Step 6: Review** product identity, migration/data retention, actual runtime capability claims and license notices before declaring completion.
   - Window title/`app_id`/CLI binary/docs say Octelis; migration copies to `octelis` and keeps `aucteris`; panel says folder rights are inactive on every supported runtime; MIT licenses and NOTICE present in both vendored crates. No exclusion list exists in the data model, so none is shown rather than inventing one.
+## Clôture (2026-11-26)
+
+Tasks 1-9 terminées, vérifiées et commitées (`8b9e042`). L'audit des
+priorités produit « accès compréhensibles, prévisibles, révocables » est
+dans `docs/superpowers/specs/2026-11-26-permissions-closure.md` : espace
+privé, droits distincts, approbations, révocation et migration sont acquis ;
+le confinement shell, la matrice de capacités par runtime et les exclusions
+restent ouverts. Les droits de dossiers restent désactivés tant que ce
+confinement n'est pas prouvé.
