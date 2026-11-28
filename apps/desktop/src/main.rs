@@ -1,6 +1,6 @@
-//! Aucteris UI — a desktop workspace for a team of AI agents.
+//! Octelis UI — a desktop workspace for a team of AI agents.
 //!
-//! Rust-native desktop interface with the embedded Aucteris agent engine.
+//! Rust-native desktop interface with the embedded Octelis agent engine.
 
 mod application;
 mod domain;
@@ -47,9 +47,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(presentation::assets::Assets)
         .run(|cx: &mut App| {
-            let engine = Arc::new(
-                application::engine::Engine::open().expect("failed to open Aucteris core"),
-            );
+            let engine =
+                Arc::new(application::engine::Engine::open().expect("failed to open Octelis core"));
             let available = cx.text_system().all_font_names();
             let mut boot_theme = presentation::theme::Theme::dark();
             boot_theme.font_sans = pick(&available, &SANS, boot_theme.font_sans.clone());
@@ -62,11 +61,11 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(900.0), px(560.0))),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Aucteris".into()),
+                        title: Some("Octelis".into()),
                         appears_transparent: false,
                         ..Default::default()
                     }),
-                    app_id: Some("aucteris-desktop".into()),
+                    app_id: Some("octelis-desktop".into()),
                     ..Default::default()
                 },
                 |window, cx| {
@@ -81,7 +80,7 @@ fn main() {
                     cx.new(|cx| Shell::new(appearance, engine, cx))
                 },
             )
-            .expect("failed to open the Aucteris UI window");
+            .expect("failed to open the Octelis UI window");
             cx.activate(true);
         });
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::model::{self, AppearancePreference, Bot, Chat, Part, Presence};
 use crate::presentation::theme::Theme;
 use crate::presentation::ui::dialog::BotFormSubmission;
-use aucteris_harness::komet_proto::SandboxLevel;
+use aucteris_harness::protocol::SandboxLevel;
 
 use super::Shell;
 
@@ -21,9 +21,7 @@ impl Shell {
         let Some(bot) = self.workspace.bot(bot_id) else {
             return;
         };
-        if !crate::application::engine::Engine::supports_scoped_folders(&bot.runtime)
-            || bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite
-        {
+        if bot.sandbox != aucteris_harness::protocol::SandboxLevel::WorkspaceWrite {
             return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -55,7 +53,7 @@ impl Shell {
                         return;
                     }
                     let value = path.to_string_lossy().to_string();
-                    if bot.allowed_folders.iter().any(|root| root == &value) {
+                    if bot.folder_grants.iter().any(|grant| grant.path == value) {
                         return;
                     }
                     this.dispatch(
@@ -234,6 +232,7 @@ impl Shell {
             activity: "Ready".into(),
             folder: folder.to_string_lossy().to_string().into(),
             allowed_folders: Vec::new(),
+            folder_grants: Vec::new(),
             instructions: form.instructions.into(),
             tokens: 0,
             context_limit: None,

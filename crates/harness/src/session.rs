@@ -9,22 +9,23 @@
 //! with honestly degraded capabilities (no resume, no steering, no
 //! per-tool approvals).
 
+use crate::backend::{
+    Backend, BackendEvent, Model, RunControls, SteerMessage, ToolDiff, UserInputAnswer,
+    UserInputQuestion,
+};
 use crate::cli_backend::CliBackend;
+use crate::protocol::{
+    DoneStatus, PermissionChoice as LocalPermissionChoice, RunPhase, SessionRequest, ToolCall,
+};
 use aucteris_core::runtime::RuntimeRegistry;
 use futures::StreamExt;
-use komet_harness::{
-    AcpHarness, CancellationToken, ClaudeHarness, CodexHarness, Harness, RunControls, SteerMessage,
-};
-use komet_proto::{
-    AgentEvent, DoneStatus, Model, PermissionChoice, RunRequest, ToolCall, ToolDiff,
-    UserInputAnswer, UserInputQuestion,
-};
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// Events a session run emits to its host (chat UI, mission bridge, tests).
 #[derive(Debug)]
@@ -36,9 +37,9 @@ pub enum EngineEvent {
     /// [`Sessions::answer_permission`].
     Permission {
         id: u64,
-        kind: komet_proto::PermissionKind,
+        kind: crate::protocol::PermissionKind,
         summary: String,
-        choices: Vec<PermissionChoice>,
+        choices: Vec<LocalPermissionChoice>,
         tool_call_id: Option<String>,
     },
     /// The agent is blocked on questions. Answer with
@@ -90,19 +91,14 @@ pub enum Action {
     ContextWindow {
         limit: u64,
     },
+    /// The runtime started, finished or failed a context compaction.
+    Compaction(String),
 }
 
 /// The komet driver behind a stored runtime id, or `None` when the CLI has
 /// no native driver — callers fall back to [`backend`] for the CLI path.
-pub fn komet_backend(runtime: &str) -> Option<Arc<dyn Harness>> {
-    match runtime.split(':').next().unwrap_or(runtime) {
-        "claude-code" => Some(Arc::new(ClaudeHarness::new())),
-        "codex" => Some(Arc::new(CodexHarness::new())),
-        "opencode" => Some(Arc::new(AcpHarness::opencode())),
-        "devin" => Some(Arc::new(AcpHarness::devin())),
-        "grok" => Some(Arc::new(AcpHarness::grok())),
-        _ => None,
-    }
+pub fn runtime_backend(runtime: &str) -> Option<Arc<dyn Backend>> {
+    crate::runtime_bridge::driver(runtime)
 }
 
 /// The single backend resolution for every runtime id: komet driver first,
@@ -112,12 +108,12 @@ pub fn backend(
     runtime: &str,
     registry: &RuntimeRegistry,
     allowed_folders: Vec<std::path::PathBuf>,
-) -> Option<Arc<dyn Harness>> {
+) -> Option<Arc<dyn Backend>> {
     let base = runtime.split(':').next().unwrap_or(runtime);
-    komet_backend(base).or_else(|| {
+    runtime_backend(base).or_else(|| {
         registry.get(base).ok().map(|adapter| {
             Arc::new(CliBackend::new(adapter, base.to_string(), allowed_folders))
-                as Arc<dyn Harness>
+                as Arc<dyn Backend>
         })
     })
 }
@@ -137,7 +133,7 @@ struct PendingInput {
 }
 
 /// Permission requests parked until the UI answers; keyed by request id.
-type PendingPermissions = Arc<Mutex<HashMap<u64, (u32, oneshot::Sender<PermissionChoice>)>>>;
+type PendingPermissions = Arc<Mutex<HashMap<u64, (u32, oneshot::Sender<LocalPermissionChoice>)>>>;
 
 pub struct Sessions {
     runtime: tokio::runtime::Runtime,
@@ -165,8 +161,8 @@ impl Sessions {
     pub fn start(
         &self,
         chat_id: u32,
-        harness: Arc<dyn Harness>,
-        request: RunRequest,
+        harness: Arc<dyn Backend>,
+        request: SessionRequest,
         out: mpsc::UnboundedSender<EngineEvent>,
     ) {
         let (steer, steering) = mpsc::channel(64);
@@ -196,7 +192,7 @@ impl Sessions {
             let controls = RunControls {
                 // Ask the UI; a dismissed card leaves the agent blocked only
                 // until the run dies, which drops the parked sender.
-                request_input: Box::new(move |questions, _source| {
+                request_input: Box::new(move |questions| {
                     let id = input_ids.fetch_add(1, Ordering::Relaxed);
                     let (tx, rx) = oneshot::channel();
                     input_queue.lock().expect("input map poisoned").insert(
@@ -270,7 +266,7 @@ impl Sessions {
     }
 
     /// Answer a parked permission request. `false` when it is already gone.
-    pub fn answer_permission(&self, id: u64, choice: PermissionChoice) -> bool {
+    pub fn answer_permission(&self, id: u64, choice: LocalPermissionChoice) -> bool {
         self.permissions
             .lock()
             .expect("permission map poisoned")
@@ -320,7 +316,7 @@ impl Sessions {
 
     /// Ask one harness which models it exposes. Blocks the calling thread, so
     /// call it from a background thread, never the UI thread.
-    pub fn models(&self, harness: &dyn Harness) -> Result<Vec<Model>, String> {
+    pub fn models(&self, harness: &dyn Backend) -> Result<Vec<Model>, String> {
         self.runtime
             .block_on(harness.models())
             .map_err(|error| error.to_string())
@@ -374,17 +370,18 @@ impl Sessions {
 }
 
 /// Translate one harness event into host actions. `Some(end)` closes the run.
-fn emit(event: AgentEvent, out: &mpsc::UnboundedSender<EngineEvent>) -> Option<Result<(), String>> {
+fn emit(
+    event: BackendEvent,
+    out: &mpsc::UnboundedSender<EngineEvent>,
+) -> Option<Result<(), String>> {
     let action = match event {
-        AgentEvent::SessionStarted {
-            model, session_id, ..
-        } => {
+        BackendEvent::SessionStarted { model, session_id } => {
             let _ = out.send(EngineEvent::SessionId(session_id));
             Some(Action::Intent(format!("Connected · {model}")))
         }
-        AgentEvent::TextDelta { text } => Some(Action::Say(text)),
-        AgentEvent::ReasoningDelta { text } => Some(Action::Thought(text)),
-        AgentEvent::ToolCall { call, .. } => {
+        BackendEvent::TextDelta { text } => Some(Action::Say(text)),
+        BackendEvent::ReasoningDelta { text } => Some(Action::Thought(text)),
+        BackendEvent::ToolCall { call } => {
             let (label, detail) = tool_display(&call);
             Some(Action::Tool {
                 icon: tool_icon(&label),
@@ -397,11 +394,10 @@ fn emit(event: AgentEvent, out: &mpsc::UnboundedSender<EngineEvent>) -> Option<R
                 detail,
             })
         }
-        AgentEvent::ToolResult {
+        BackendEvent::ToolResult {
             is_error,
             output,
             diff,
-            ..
         } => {
             if let Some(diff) = diff {
                 let (added, removed) = diff_counts(&diff);
@@ -419,36 +415,30 @@ fn emit(event: AgentEvent, out: &mpsc::UnboundedSender<EngineEvent>) -> Option<R
                     if is_error { "Failed" } else { "Completed" }.to_string()
                 }))))
         }
-        AgentEvent::ToolProgress { text, append, .. } => {
-            Some(Action::ToolProgress { text, append })
-        }
-        AgentEvent::RunPhase { phase } => Some(Action::Phase(match phase {
-            komet_proto::RunPhase::Starting => "Starting…",
-            komet_proto::RunPhase::WaitingModel => "Thinking…",
-            komet_proto::RunPhase::Streaming => "Writing…",
-            komet_proto::RunPhase::Tool => "Working…",
+        BackendEvent::ToolProgress { text, append } => Some(Action::ToolProgress { text, append }),
+        BackendEvent::RunPhase { phase } => Some(Action::Phase(match phase {
+            RunPhase::Starting => "Starting…",
+            RunPhase::WaitingModel => "Thinking…",
+            RunPhase::Streaming => "Writing…",
+            RunPhase::Tool => "Working…",
         })),
-        AgentEvent::Usage {
-            input_tokens,
-            output_tokens,
+        BackendEvent::Usage {
+            input,
+            output,
             context_limit,
-            ..
         } => Some(Action::Usage {
-            input: input_tokens,
-            output: output_tokens,
+            input,
+            output,
             context_limit,
         }),
-        AgentEvent::ContextWindow { stats } if stats.context_limit > 0 => {
-            Some(Action::ContextWindow {
-                limit: stats.context_limit,
-            })
-        }
-        AgentEvent::Error { message, .. } => Some(Action::Error(message)),
-        AgentEvent::Done {
+        BackendEvent::ContextWindow { limit } => Some(Action::ContextWindow { limit }),
+        BackendEvent::Compaction { status } => Some(Action::Compaction(status)),
+        BackendEvent::Error { message } => Some(Action::Error(message)),
+        BackendEvent::Done {
             status,
             error,
             session_id,
-            ..
+            result: _,
         } => {
             if let Some(session_id) = session_id {
                 let _ = out.send(EngineEvent::SessionId(session_id));
@@ -458,7 +448,6 @@ fn emit(event: AgentEvent, out: &mpsc::UnboundedSender<EngineEvent>) -> Option<R
                 DoneStatus::Errored => Err(error.unwrap_or_else(|| "agent run failed".into())),
             });
         }
-        _ => None,
     };
     if let Some(action) = action {
         let _ = out.send(EngineEvent::Action(action));
@@ -600,7 +589,7 @@ pub fn tool_icon(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use komet_proto::HarnessId;
+    use async_trait::async_trait;
 
     fn question(id: &str) -> UserInputQuestion {
         UserInputQuestion {
@@ -644,15 +633,15 @@ mod tests {
         let sessions = Sessions::new().unwrap();
         let (tx, rx) = oneshot::channel();
         sessions.permissions.lock().unwrap().insert(9, (1, tx));
-        assert!(sessions.answer_permission(9, PermissionChoice::Deny));
-        assert_eq!(rx.blocking_recv().unwrap(), PermissionChoice::Deny);
-        assert!(!sessions.answer_permission(9, PermissionChoice::Allow));
+        assert!(sessions.answer_permission(9, LocalPermissionChoice::Deny));
+        assert_eq!(rx.blocking_recv().unwrap(), LocalPermissionChoice::Deny);
+        assert!(!sessions.answer_permission(9, LocalPermissionChoice::Allow));
     }
 
     #[test]
     fn text_and_session_id_reach_the_ui() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(emit(AgentEvent::TextDelta { text: "hi".into() }, &tx).is_none());
+        assert!(emit(BackendEvent::TextDelta { text: "hi".into() }, &tx).is_none());
         assert!(matches!(
             rx.try_recv(),
             Ok(EngineEvent::Action(Action::Say(text))) if text == "hi"
@@ -660,13 +649,9 @@ mod tests {
 
         assert!(
             emit(
-                AgentEvent::SessionStarted {
-                    harness: HarnessId::Mock,
+                BackendEvent::SessionStarted {
                     model: "m".into(),
-                    tools: Vec::new(),
-                    cwd: "/".into(),
                     session_id: "sess-1".into(),
-                    assistant_message_id: "a".into(),
                 },
                 &tx,
             )
@@ -686,24 +671,22 @@ mod tests {
     fn done_closes_the_run_and_errors_carry_the_message() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let end = emit(
-            AgentEvent::Done {
+            BackendEvent::Done {
                 status: DoneStatus::Errored,
-                result: None,
                 error: Some("boom".into()),
                 session_id: None,
-                reason: None,
+                result: None,
             },
             &tx,
         );
         assert_eq!(end, Some(Err("boom".into())));
 
         let end = emit(
-            AgentEvent::Done {
+            BackendEvent::Done {
                 status: DoneStatus::Completed,
-                result: None,
                 error: None,
                 session_id: None,
-                reason: None,
+                result: None,
             },
             &tx,
         );
@@ -738,5 +721,195 @@ mod tests {
             new_text: String::new(),
         };
         assert_eq!(diff_counts(&diff), (0, 2));
+    }
+
+    struct FakeBackend {
+        events: Vec<BackendEvent>,
+        steerable: bool,
+    }
+
+    #[async_trait]
+    impl Backend for FakeBackend {
+        fn supports_steering(&self) -> bool {
+            self.steerable
+        }
+
+        async fn models(&self) -> Result<Vec<Model>, crate::protocol::AdapterError> {
+            Ok(Vec::new())
+        }
+
+        async fn run(
+            &self,
+            _request: SessionRequest,
+            _controls: RunControls,
+        ) -> Result<crate::backend::EventStream, crate::protocol::AdapterError> {
+            Ok(Box::pin(futures::stream::iter(
+                self.events.clone().into_iter().map(Ok),
+            )))
+        }
+    }
+
+    struct IdleBackend {
+        steerable: bool,
+    }
+
+    #[async_trait]
+    impl Backend for IdleBackend {
+        fn supports_steering(&self) -> bool {
+            self.steerable
+        }
+
+        async fn models(&self) -> Result<Vec<Model>, crate::protocol::AdapterError> {
+            Ok(Vec::new())
+        }
+
+        async fn run(
+            &self,
+            _request: SessionRequest,
+            controls: RunControls,
+        ) -> Result<crate::backend::EventStream, crate::protocol::AdapterError> {
+            Ok(Box::pin(futures::stream::once(async move {
+                // Hold the whole control set: the steering receiver must stay
+                // open for the run, and field-precise capture would drop it.
+                let controls = controls;
+                controls.interrupt.cancelled().await;
+                Ok(BackendEvent::Done {
+                    status: DoneStatus::Interrupted,
+                    error: None,
+                    session_id: None,
+                    result: None,
+                })
+            })))
+        }
+    }
+
+    struct PermissionBackend;
+
+    #[async_trait]
+    impl Backend for PermissionBackend {
+        async fn models(&self) -> Result<Vec<Model>, crate::protocol::AdapterError> {
+            Ok(Vec::new())
+        }
+
+        async fn run(
+            &self,
+            _request: SessionRequest,
+            controls: RunControls,
+        ) -> Result<crate::backend::EventStream, crate::protocol::AdapterError> {
+            let permission = (controls.request_permission)(
+                crate::protocol::PermissionKind::Tool {
+                    name: "Bash".into(),
+                },
+                "Run it?".into(),
+                vec![LocalPermissionChoice::Allow, LocalPermissionChoice::Deny],
+                None,
+            );
+            Ok(Box::pin(futures::stream::once(async move {
+                let choice = permission.await.unwrap_or(LocalPermissionChoice::Deny);
+                Ok(BackendEvent::Done {
+                    status: if choice == LocalPermissionChoice::Deny {
+                        DoneStatus::Interrupted
+                    } else {
+                        DoneStatus::Completed
+                    },
+                    error: None,
+                    session_id: None,
+                    result: None,
+                })
+            })))
+        }
+    }
+
+    #[test]
+    fn start_streams_and_finishes_a_run() {
+        let sessions = Sessions::new().unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+            steerable: true,
+            events: vec![
+                BackendEvent::SessionStarted {
+                    model: "m".into(),
+                    session_id: "s".into(),
+                },
+                BackendEvent::TextDelta { text: "hi".into() },
+                BackendEvent::Done {
+                    status: DoneStatus::Completed,
+                    error: None,
+                    session_id: None,
+                    result: None,
+                },
+            ],
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        sessions.start(1, backend, SessionRequest::default(), tx);
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::SessionId(id) if id == "s"
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::Action(Action::Intent(_))
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::Action(Action::Say(text)) if text == "hi"
+        ));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::Finished(Ok(()))
+        ));
+        assert!(!sessions.running(1));
+    }
+
+    #[test]
+    fn stop_interrupts_and_clears_session_state() {
+        let sessions = Sessions::new().unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(IdleBackend { steerable: true });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        sessions.start(2, backend, SessionRequest::default(), tx);
+        assert!(sessions.running(2));
+        assert!(sessions.can_steer(2));
+        assert!(sessions.steer(2, "go".into()));
+        sessions.stop(2);
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::Finished(Ok(()))
+        ));
+        assert!(!sessions.running(2));
+        assert!(!sessions.can_steer(2));
+    }
+
+    #[test]
+    fn steering_is_refused_when_unsupported() {
+        let sessions = Sessions::new().unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(IdleBackend { steerable: false });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        sessions.start(3, backend, SessionRequest::default(), tx);
+        assert!(sessions.running(3));
+        assert!(!sessions.can_steer(3));
+        assert!(!sessions.steer(3, "go".into()));
+        sessions.stop(3);
+    }
+
+    #[test]
+    fn parked_approval_is_answered_once_and_cleaned_up() {
+        let sessions = Sessions::new().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        sessions.start(
+            4,
+            Arc::new(PermissionBackend),
+            SessionRequest::default(),
+            tx,
+        );
+        let EngineEvent::Permission { id, .. } = rx.blocking_recv().unwrap() else {
+            panic!("expected a permission request");
+        };
+        assert!(sessions.permissions.lock().unwrap().contains_key(&id));
+        assert!(sessions.answer_permission(id, LocalPermissionChoice::Allow));
+        assert!(!sessions.answer_permission(id, LocalPermissionChoice::Allow));
+        assert!(matches!(
+            rx.blocking_recv().unwrap(),
+            EngineEvent::Finished(Ok(()))
+        ));
+        assert!(sessions.permissions.lock().unwrap().is_empty());
     }
 }

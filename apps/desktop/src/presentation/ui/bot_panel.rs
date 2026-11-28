@@ -4,7 +4,7 @@
 //! that look interactive are interactive — each one changes something and the
 //! change is visible immediately.
 
-use aucteris_harness::komet_proto::SandboxLevel;
+use aucteris_harness::protocol::SandboxLevel;
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, div,
     prelude::*, px,
@@ -14,6 +14,50 @@ use crate::presentation::theme::{Theme, metrics, text as typo};
 use crate::presentation::ui::dialog::PickerHost;
 use crate::presentation::ui::shell::Shell;
 use crate::presentation::ui::widgets::{self, compact_count};
+
+fn permission_toggle(
+    bot: u32,
+    index: usize,
+    label: &'static str,
+    write: bool,
+    read_enabled: bool,
+    write_enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let enabled = if write { write_enabled } else { read_enabled };
+    div()
+        .id((
+            "folder-right",
+            bot as usize * 10000 + index * 10 + usize::from(write),
+        ))
+        .px(px(metrics::SPACE_1))
+        .py(px(metrics::PX_2))
+        .rounded(px(metrics::RADIUS_CONTROL))
+        .text_size(px(typo::TINY))
+        .text_color(if enabled {
+            theme.accent
+        } else {
+            theme.ink_tertiary
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.dispatch(
+                crate::presentation::ui::action::UiAction::SetFolderRights {
+                    bot,
+                    index,
+                    read: if write { read_enabled } else { !read_enabled },
+                    write: if write { !write_enabled } else { write_enabled },
+                },
+                cx,
+            )
+        }))
+        .child(format!(
+            "{label}: {}",
+            if enabled { "Activé" } else { "Désactivé" }
+        ))
+        .into_any_element()
+}
 
 impl Shell {
     /// Popovers render at the shell root so the panel's scroll viewport cannot
@@ -57,18 +101,18 @@ impl Shell {
                     let levels = [
                         (
                             SandboxLevel::ReadOnly,
-                            "Read only",
-                            "Can inspect files without changing them.",
+                            "Lecture seule",
+                            "Aucune écriture. Les limites effectives dépendent du runtime.",
                         ),
                         (
                             SandboxLevel::WorkspaceWrite,
-                            "Workspace write",
-                            "Can edit the private workspace and approved folders. Other writes need your approval.",
+                            "Écriture de l'espace de travail",
+                            "L'écriture dans l'espace de travail est le mode par défaut. Les droits des dossiers choisis peuvent être inactifs pour ce runtime."
                         ),
                         (
                             SandboxLevel::DangerFullAccess,
-                            "Full access",
-                            "Can access files and tools without sandbox limits.",
+                            "Accès complet",
+                            "Désactive explicitement les restrictions du bac à sable ; à choisir seulement si vous faites confiance à ce runtime."
                         ),
                     ];
                     let mut options: Vec<AnyElement> = Vec::new();
@@ -328,7 +372,7 @@ impl Shell {
                 div()
                     .text_size(px(typo::BODY))
                     .text_color(theme.ink_secondary)
-                    .child("Private workspace"),
+                    .child("Espace de travail privé"),
             )
             .child(
                 div()
@@ -341,13 +385,15 @@ impl Shell {
                     .child(bot.folder.to_string()),
             );
 
-        let can_add_folders =
-            crate::application::engine::Engine::supports_scoped_folders(&bot.runtime)
-                && bot.sandbox == SandboxLevel::WorkspaceWrite;
-        let allowed_folders = bot.allowed_folders.clone();
+        // Let users maintain intended grants even when the selected runtime
+        // cannot enforce them; the status below explicitly marks them inactive.
+        let can_add_folders = bot.sandbox == SandboxLevel::WorkspaceWrite;
+        let scoped_folders_active =
+            crate::application::engine::Engine::supports_scoped_folders(&bot.runtime);
+        let folder_grants = bot.folder_grants.clone();
         let bot_id = bot.id;
         let mut allowed_rows: Vec<AnyElement> = Vec::new();
-        for (index, folder) in allowed_folders.iter().enumerate() {
+        for (index, grant) in folder_grants.iter().enumerate() {
             allowed_rows.push(
                 div()
                     .flex()
@@ -361,8 +407,33 @@ impl Shell {
                             .font_family(theme.font_mono.clone())
                             .text_size(px(typo::TINY))
                             .text_color(theme.ink_secondary)
-                            .child(folder.clone()),
+                            .child(format!(
+                                "{}  ·  {}{}",
+                                grant.path,
+                                if grant.read { "Read" } else { "—" },
+                                if grant.write { " / Write" } else { "" }
+                            )),
                     )
+                    .child(permission_toggle(
+                        bot_id,
+                        index,
+                        "Lecture",
+                        false,
+                        grant.read,
+                        grant.write,
+                        theme,
+                        cx,
+                    ))
+                    .child(permission_toggle(
+                        bot_id,
+                        index,
+                        "Écriture",
+                        true,
+                        grant.read,
+                        grant.write,
+                        theme,
+                        cx,
+                    ))
                     .child(widgets::icon_button(
                         ("remove-allowed-folder", bot_id as usize * 1000 + index),
                         "x",
@@ -402,26 +473,31 @@ impl Shell {
                 }))
             })
             .child(widgets::icon("plus", 13.0, theme.ink_secondary))
-            .child("Add folder");
+            .child("Ajouter un dossier");
         let allowed_section = div()
             .flex()
             .flex_col()
             .gap(px(metrics::SPACE_1))
-            .child(widgets::section_label("Allowed folders", theme))
+            .child(widgets::section_label("Dossiers autorisés", theme))
             .children(allowed_rows)
-            .when(allowed_folders.is_empty(), |this| {
+            .child(div().text_size(px(typo::TINY)).text_color(if scoped_folders_active { theme.success } else { theme.warning }).child(
+                if scoped_folders_active {
+                    "Les droits des dossiers sont appliqués par ce runtime."
+                } else {
+                    "Droits de dossiers inactifs : ce runtime ne peut pas garantir le confinement aux chemins choisis, y compris via les commandes shell."
+                }
+            ))
+            .when(folder_grants.is_empty(), |this| {
                 this.child(
                     div()
                         .text_size(px(typo::TINY))
                         .text_color(theme.ink_tertiary)
                         .child(if can_add_folders {
-                            "No additional folders"
-                        } else if crate::application::engine::Engine::supports_scoped_folders(
-                            &bot.runtime,
-                        ) {
-                            "Set permission level to Workspace write to add folders"
+                            "Aucun dossier supplémentaire"
+                        } else if bot.sandbox != SandboxLevel::WorkspaceWrite {
+                            "Passez le niveau de permission à Écriture de l'espace de travail pour configurer des dossiers"
                         } else {
-                            "This runtime does not support persistent folder access"
+                            "Aucun dossier supplémentaire configuré"
                         }),
                 )
             })
@@ -447,6 +523,116 @@ impl Shell {
             },
         );
 
+        let queue_rows: Vec<AnyElement> = self
+            .workspace
+            .queue
+            .iter()
+            .filter(|item| item.bot == bot_id)
+            .map(|item| {
+                let title = self
+                    .workspace
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == item.chat)
+                    .map(|chat| chat.title.to_string())
+                    .unwrap_or_else(|| "Chat supprimé".to_string());
+                let id = item.id;
+                let paused = item.paused;
+                let toggle_label = if paused { "Reprendre" } else { "Pause" };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .child(format!(
+                                "{title}  ·  {}",
+                                if paused { "en pause" } else { "en attente" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("queue-toggle", id as usize))
+                            .h(px(metrics::CONTROL_SM))
+                            .px(px(metrics::SPACE_2))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metrics::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.hover_wash()))
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let action = if paused {
+                                    crate::presentation::ui::action::UiAction::ResumeQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                } else {
+                                    crate::presentation::ui::action::UiAction::PauseQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                };
+                                this.dispatch(action, cx)
+                            }))
+                            .child(toggle_label),
+                    )
+                    .child(widgets::icon_button(
+                        ("cancel-queued", id as usize),
+                        "x",
+                        "Cancel queued turn",
+                        theme,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.dispatch(
+                                crate::presentation::ui::action::UiAction::CancelQueuedRun {
+                                    bot: bot_id,
+                                    id,
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let active_run = self.run_chat.and_then(|id| {
+            self.workspace
+                .chats
+                .iter()
+                .find(|chat| chat.id == id)
+                .map(|chat| chat.title.to_string())
+        });
+        let queue_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(widgets::section_label("File d'attente", theme))
+            .when_some(active_run, |this, title| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.success)
+                        .child(format!("Run actif : {title}")),
+                )
+            })
+            .children(queue_rows)
+            .when(
+                self.workspace.queue.iter().all(|item| item.bot != bot_id),
+                |this| {
+                    this.child(
+                        div()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child("Aucun tour en attente"),
+                    )
+                },
+            );
         let instructions = div()
             .p(px(metrics::SPACE_3))
             .rounded(px(metrics::RADIUS_CARD))
@@ -537,6 +723,7 @@ impl Shell {
                             .child(folder_row),
                     )
                     .child(allowed_section)
+                    .child(queue_section)
                     .child(
                         div()
                             .flex()

@@ -1,0 +1,11 @@
+# Build configuration tuned for a 4-core / 8 GB dev machine:
+# cap parallel jobs so rustc leaves cores and RAM for the editor,
+# and use a fast linker (mold) to cut link time on heavy crates (gpui).
+
+[build]
+# Leave 2 cores free for rust-analyzer, the editor and the OS.
+jobs = 2
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

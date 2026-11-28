@@ -23,7 +23,7 @@ impl Shell {
             theme,
             cx,
             "Settings",
-            Some("Preferences for this Aucteris workspace.".into()),
+            Some("Preferences for this Octelis workspace.".into()),
         );
 
         let mut navigation = Vec::new();
@@ -414,7 +414,7 @@ impl Shell {
                         .text_size(px(typo::TINY))
                         .text_color(theme.ink_tertiary)
                         .child(format!(
-                            "Install `{}` and restart Aucteris to make this provider available.",
+                            "Install `{}` and restart Octelis to make this provider available.",
                             cli.executable
                         ))
                         .into_any_element()
@@ -721,8 +721,8 @@ impl Shell {
             .gap(px(metrics::SPACE_3))
             .child(Self::settings_section(
                 theme,
-                "Aucteris",
-                "Application and local workspace information.",
+                "Octelis",
+                "Application et informations de l'espace de travail local.",
                 div()
                     .flex()
                     .flex_col()

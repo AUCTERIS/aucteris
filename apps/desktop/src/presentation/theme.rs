@@ -1,7 +1,7 @@
 //! Design tokens.
 //!
 //! The app is painted from a single token set with two appearances ("Midnight"
-//! and "Daylight"), the same arrangement komet uses: colors are data, numbers
+//! and "Daylight"), the same arrangement the original Komet UI used: colors are data, numbers
 //! are functions of the layout, and no view ever hardcodes a hex value.
 //!
 //! Daylight is designed, not inverted. Chrome (the sidebar) goes *darker* than

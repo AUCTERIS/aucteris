@@ -125,7 +125,7 @@ impl RuntimeAdapter for ClaudeAdapter {
             workspace_isolation: IsolationLevel::RuntimeAssisted,
             resource_accounting: true, // usage in result event
             limitations: vec![
-                "tool calls are not mediated by Aucteris; allowedTools/disallowedTools are CLI-level best effort".into(),
+                "tool calls are not mediated by Octelis; allowedTools/disallowedTools are CLI-level best effort".into(),
                 "Bash can still reach the network despite WebFetch/WebSearch denial".into(),
                 "no OS-level sandbox; confinement relies on workspace dir + prompt rules".into(),
             ],
