@@ -15,6 +15,47 @@ use crate::presentation::ui::dialog::PickerHost;
 use crate::presentation::ui::shell::Shell;
 use crate::presentation::ui::widgets::{self, compact_count};
 
+fn permission_toggle(
+    bot: u32,
+    index: usize,
+    label: &'static str,
+    read_enabled: bool,
+    write_enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let write = label == "Write";
+    let enabled = if write { write_enabled } else { read_enabled };
+    div()
+        .id((
+            "folder-right",
+            bot as usize * 10000 + index * 10 + usize::from(write),
+        ))
+        .px(px(metrics::SPACE_1))
+        .py(px(metrics::PX_2))
+        .rounded(px(metrics::RADIUS_CONTROL))
+        .text_size(px(typo::TINY))
+        .text_color(if enabled {
+            theme.accent
+        } else {
+            theme.ink_tertiary
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.dispatch(
+                crate::presentation::ui::action::UiAction::SetFolderRights {
+                    bot,
+                    index,
+                    read: if write { read_enabled } else { !read_enabled },
+                    write: if write { !write_enabled } else { write_enabled },
+                },
+                cx,
+            )
+        }))
+        .child(format!("{label}: {}", if enabled { "On" } else { "Off" }))
+        .into_any_element()
+}
+
 impl Shell {
     /// Popovers render at the shell root so the panel's scroll viewport cannot
     /// clip the model list or the permissions menu.
@@ -58,17 +99,17 @@ impl Shell {
                         (
                             SandboxLevel::ReadOnly,
                             "Read only",
-                            "Can inspect files without changing them.",
+                            "No writes. Effective filesystem limits depend on the runtime.",
                         ),
                         (
                             SandboxLevel::WorkspaceWrite,
                             "Workspace write",
-                            "Can edit the private workspace and approved folders. Other writes need your approval.",
+                            "Workspace writing is the default. Selected-folder rights may be inactive for this runtime."
                         ),
                         (
                             SandboxLevel::DangerFullAccess,
                             "Full access",
-                            "Can access files and tools without sandbox limits.",
+                            "Explicitly disables sandbox restrictions; only choose if you trust this runtime."
                         ),
                     ];
                     let mut options: Vec<AnyElement> = Vec::new();
@@ -341,13 +382,15 @@ impl Shell {
                     .child(bot.folder.to_string()),
             );
 
-        let can_add_folders =
-            crate::application::engine::Engine::supports_scoped_folders(&bot.runtime)
-                && bot.sandbox == SandboxLevel::WorkspaceWrite;
-        let allowed_folders = bot.allowed_folders.clone();
+        // Let users maintain intended grants even when the selected runtime
+        // cannot enforce them; the status below explicitly marks them inactive.
+        let can_add_folders = bot.sandbox == SandboxLevel::WorkspaceWrite;
+        let scoped_folders_active =
+            crate::application::engine::Engine::supports_scoped_folders(&bot.runtime);
+        let folder_grants = bot.folder_grants.clone();
         let bot_id = bot.id;
         let mut allowed_rows: Vec<AnyElement> = Vec::new();
-        for (index, folder) in allowed_folders.iter().enumerate() {
+        for (index, grant) in folder_grants.iter().enumerate() {
             allowed_rows.push(
                 div()
                     .flex()
@@ -361,8 +404,31 @@ impl Shell {
                             .font_family(theme.font_mono.clone())
                             .text_size(px(typo::TINY))
                             .text_color(theme.ink_secondary)
-                            .child(folder.clone()),
+                            .child(format!(
+                                "{}  ·  {}{}",
+                                grant.path,
+                                if grant.read { "Read" } else { "—" },
+                                if grant.write { " / Write" } else { "" }
+                            )),
                     )
+                    .child(permission_toggle(
+                        bot_id,
+                        index,
+                        "Read",
+                        grant.read,
+                        grant.write,
+                        theme,
+                        cx,
+                    ))
+                    .child(permission_toggle(
+                        bot_id,
+                        index,
+                        "Write",
+                        grant.read,
+                        grant.write,
+                        theme,
+                        cx,
+                    ))
                     .child(widgets::icon_button(
                         ("remove-allowed-folder", bot_id as usize * 1000 + index),
                         "x",
@@ -409,19 +475,20 @@ impl Shell {
             .gap(px(metrics::SPACE_1))
             .child(widgets::section_label("Allowed folders", theme))
             .children(allowed_rows)
-            .when(allowed_folders.is_empty(), |this| {
+            .child(div().text_size(px(typo::TINY)).text_color(if scoped_folders_active { theme.success } else { theme.warning }).child(
+                if scoped_folders_active { "Folder rights are enforced by this runtime." } else { "Saved folder rights are inactive: this runtime cannot guarantee selected-path confinement, including through shell commands." }
+            ))
+            .when(folder_grants.is_empty(), |this| {
                 this.child(
                     div()
                         .text_size(px(typo::TINY))
                         .text_color(theme.ink_tertiary)
                         .child(if can_add_folders {
                             "No additional folders"
-                        } else if crate::application::engine::Engine::supports_scoped_folders(
-                            &bot.runtime,
-                        ) {
-                            "Set permission level to Workspace write to add folders"
+                        } else if bot.sandbox != SandboxLevel::WorkspaceWrite {
+                            "Set permission level to Workspace write to configure folder rights"
                         } else {
-                            "This runtime does not support persistent folder access"
+                            "No additional folders configured"
                         }),
                 )
             })
@@ -447,14 +514,96 @@ impl Shell {
             },
         );
 
-        let instructions = div()
+        let profile_sections = [
+            ("Personality", bot.personality.as_ref()),
+            ("Response style", bot.response_style.as_ref()),
+            ("Working method", bot.working_method.as_ref()),
+            ("Additional instructions", bot.instructions.as_ref()),
+        ];
+        let profile_rows: Vec<AnyElement> = profile_sections
+            .into_iter()
+            .filter(|(_, content)| !content.trim().is_empty())
+            .map(|(label, content)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(metrics::SPACE_1))
+                    .child(widgets::section_label(label, theme))
+                    .child(
+                        div()
+                            .p(px(metrics::SPACE_3))
+                            .rounded(px(metrics::RADIUS_CARD))
+                            .bg(theme.inset)
+                            .text_size(px(typo::META))
+                            .line_height(px(typo::META_LINE + 2.0))
+                            .text_color(theme.ink_secondary)
+                            .child(content.to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let used_tools = self.workspace.tools_used_by_bot(bot.id);
+        let tool_categories = [
+            crate::domain::model::ToolCategory::Skill,
+            crate::domain::model::ToolCategory::Mcp,
+            crate::domain::model::ToolCategory::Tool,
+        ];
+        let mut tool_sections: Vec<AnyElement> = Vec::new();
+        for category in tool_categories {
+            let names: Vec<_> = used_tools
+                .iter()
+                .filter(|tool| tool.category == category)
+                .map(|tool| tool.name.clone())
+                .collect();
+            let content = if names.is_empty() {
+                "None observed yet".to_string()
+            } else {
+                names.join(" · ")
+            };
+            tool_sections.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(metrics::SPACE_2))
+                    .child(
+                        div()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child(category.label()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_size(px(typo::META))
+                            .text_color(if names.is_empty() {
+                                theme.ink_tertiary
+                            } else {
+                                theme.ink_secondary
+                            })
+                            .child(content),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let tool_inventory = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_2))
             .p(px(metrics::SPACE_3))
             .rounded(px(metrics::RADIUS_CARD))
             .bg(theme.inset)
-            .text_size(px(typo::META))
-            .line_height(px(typo::META_LINE + 2.0))
-            .text_color(theme.ink_secondary)
-            .child(bot.instructions.to_string());
+            .children(tool_sections)
+            .child(
+                div()
+                    .pt(px(metrics::SPACE_1))
+                    .text_size(px(typo::TINY))
+                    .text_color(theme.ink_tertiary)
+                    .child("Usage observed in saved chats · not an assignment list"),
+            );
 
         // Unknown window stays an empty meter: inventing a denominator
         // would make the bar a lie.
@@ -544,13 +693,14 @@ impl Shell {
                             .gap(px(metrics::SPACE_1))
                             .child(permissions_row),
                     )
+                    .when(!profile_rows.is_empty(), |this| this.children(profile_rows))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(metrics::SPACE_2))
-                            .child(widgets::section_label("Instructions", theme))
-                            .child(instructions),
+                            .child(widgets::section_label("Tools used", theme))
+                            .child(tool_inventory),
                     )
                     // Token counts are an Advanced detail.
                     .when(!self.settings.mode.is_simple(), |this| {

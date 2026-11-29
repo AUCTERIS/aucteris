@@ -450,6 +450,9 @@ impl Shell {
                     )
                 })
                 .into_any_element(),
+            Part::SetupChoice { .. } | Part::SetupApproval { .. } | Part::SetupQuestion { .. } => {
+                self.card_view(theme, cx, chat_index, message_index, part_index, part)
+            }
             Part::Approval { .. } => {
                 self.card_view(theme, cx, chat_index, message_index, part_index, part)
             }

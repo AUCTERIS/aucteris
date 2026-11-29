@@ -96,6 +96,78 @@ impl Shell {
         }
     }
 
+    /// The setup card's inline answer field: type, delete, send, cancel.
+    pub(crate) fn on_setup_question_reply_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((chat_id, message, part)) = self.setup_question_reply_draft.target() else {
+            return;
+        };
+        let Some(chat_index) = self
+            .workspace
+            .chats
+            .iter()
+            .position(|chat| chat.id == chat_id)
+        else {
+            return;
+        };
+        self.caret_visible = true;
+        let modifiers = event.keystroke.modifiers;
+        if (modifiers.control || modifiers.platform) && event.keystroke.key == "v" {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                let mut answer = self.setup_question_reply_draft.text().to_string();
+                answer.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                self.setup_question_reply_draft.set_text(answer);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if modifiers.control || modifiers.platform {
+            if event.keystroke.key == "enter" {
+                self.submit_setup_question_reply(chat_index, message, part, window, cx);
+            }
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" if !modifiers.shift => {
+                self.submit_setup_question_reply(chat_index, message, part, window, cx);
+            }
+            "enter" => {}
+            "escape" => {
+                cx.stop_propagation();
+                window.prevent_default();
+                self.cancel_setup_question_reply(cx);
+                window.focus(&self.focus.clone(), cx);
+            }
+            "backspace" => {
+                let mut answer = self.setup_question_reply_draft.text().to_string();
+                answer.pop();
+                self.setup_question_reply_draft.set_text(answer);
+                cx.notify();
+            }
+            key => {
+                let typed = event
+                    .keystroke
+                    .key_char
+                    .clone()
+                    .or_else(|| (key == "space").then(|| " ".to_string()));
+                if let Some(typed) = typed.filter(|text| !text.is_empty()) {
+                    let mut answer = self.setup_question_reply_draft.text().to_string();
+                    answer.push_str(&typed);
+                    self.setup_question_reply_draft.set_text(answer);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     /// The sidebar search's key handler.
     pub(crate) fn on_search_key(
         &mut self,

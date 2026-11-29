@@ -955,6 +955,32 @@ impl Shell {
         let target = ContextTarget::Bot(bot.id);
         let accessible_label = format!("{}; {}; {}", bot.name, bot.role, bot.activity);
         let focus_color = theme.focus;
+        let used_tools = self.workspace.tools_used_by_bot(bot.id);
+        let tool_summary = if used_tools.is_empty() {
+            "No tools used yet".to_string()
+        } else {
+            [
+                crate::domain::model::ToolCategory::Skill,
+                crate::domain::model::ToolCategory::Mcp,
+                crate::domain::model::ToolCategory::Tool,
+            ]
+            .into_iter()
+            .filter_map(|category| {
+                let names: Vec<_> = used_tools
+                    .iter()
+                    .filter(|tool| tool.category == category)
+                    .map(|tool| {
+                        tool.name
+                            .strip_prefix("Using ")
+                            .unwrap_or(tool.name.as_str())
+                            .to_string()
+                    })
+                    .collect();
+                (!names.is_empty()).then(|| format!("{}: {}", category.label(), names.join(", ")))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+        };
 
         div()
             .id(("chat-row", index))
@@ -987,7 +1013,7 @@ impl Shell {
             )
             .mx(px(metrics::SPACE_1))
             .px(px(metrics::SPACE_2))
-            .h(px(metrics::SIDEBAR_BOT_ROW_HEIGHT))
+            .h(px(metrics::SIDEBAR_BOT_ROW_HEIGHT + metrics::SPACE_3))
             .flex()
             .items_center()
             .gap(px(metrics::SPACE_2))
@@ -1078,6 +1104,14 @@ impl Shell {
                                 theme,
                                 metrics::PRESENCE_DOT,
                             )),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child(tool_summary),
                     ),
             )
             .into_any_element()

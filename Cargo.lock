@@ -491,6 +491,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aucteris-capabilities"
+version = "0.1.0"
+
+[[package]]
 name = "aucteris-cli"
 version = "0.1.0"
 dependencies = [

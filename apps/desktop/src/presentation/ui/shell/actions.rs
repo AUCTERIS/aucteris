@@ -4,14 +4,266 @@
 use gpui::{Context, PathPromptOptions, Window};
 use std::path::{Path, PathBuf};
 
-use crate::domain::model::{self, AppearancePreference, Bot, Chat, Part, Presence};
+use crate::domain::model::{self, AppearancePreference, Author, Bot, Chat, Part, Presence};
 use crate::presentation::theme::Theme;
 use crate::presentation::ui::dialog::BotFormSubmission;
 use aucteris_harness::komet_proto::SandboxLevel;
 
 use super::Shell;
+use super::run::{setup_question_awaits_answer, setup_question_has_answer};
 
 impl Shell {
+    pub(crate) fn reply_to_setup_question(
+        &mut self,
+        chat_index: usize,
+        message_index: usize,
+        part_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.workspace.chats.get(chat_index) else {
+            return;
+        };
+        let Some(Part::SetupQuestion { answer: None, .. }) = chat
+            .messages
+            .get(message_index)
+            .and_then(|message| message.parts.get(part_index))
+        else {
+            return;
+        };
+        let Some(bot_id) = chat.bot else {
+            return;
+        };
+        if self.running()
+            || self
+                .workspace
+                .bot(bot_id)
+                .is_none_or(|bot| bot.setup_status != model::BotSetupStatus::InterviewInProgress)
+        {
+            return;
+        }
+        let chat_id = chat.id;
+        self.setup_question_reply_draft
+            .open(chat_id, message_index, part_index);
+        if self.workspace.selected != chat_index {
+            self.select_chat(chat_index, cx);
+        }
+        cx.notify();
+    }
+
+    /// Send the answer typed inside a setup question card through the setup
+    /// interview. The ordinary composer draft and its attachments are left
+    /// exactly as they were.
+    pub(crate) fn submit_setup_question_reply(
+        &mut self,
+        chat_index: usize,
+        message_index: usize,
+        part_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat_id) = self.workspace.chats.get(chat_index).map(|chat| chat.id) else {
+            return;
+        };
+        if !self
+            .setup_question_reply_draft
+            .can_submit(chat_id, message_index, part_index)
+        {
+            return;
+        }
+        // Steering only works inside the chat that owns the live run.
+        if self.running() && self.run_chat != Some(chat_id) {
+            return;
+        }
+        if self.workspace.selected != chat_index {
+            self.select_chat(chat_index, cx);
+        }
+        let Some(message) = self
+            .workspace
+            .chats
+            .get(chat_index)
+            .and_then(|chat| chat.messages.get(message_index))
+        else {
+            return;
+        };
+        if !setup_question_awaits_answer(message, part_index) {
+            cx.notify();
+            return;
+        }
+        let answer = self.setup_question_reply_draft.text().trim().to_string();
+        let composer_draft = std::mem::take(&mut self.draft);
+        let composer_attachments = self.draft_attachments.remove(&chat_id);
+        self.draft = answer;
+        self.setup_question_reply = Some((chat_id, message_index, part_index));
+        self.submit(window, cx);
+        self.draft = composer_draft;
+        if let Some(attachments) = composer_attachments {
+            self.draft_attachments.insert(chat_id, attachments);
+        }
+        let answered = self
+            .workspace
+            .chats
+            .get(chat_index)
+            .and_then(|chat| chat.messages.get(message_index))
+            .is_some_and(|message| setup_question_has_answer(message, part_index));
+        if answered {
+            window.focus(&self.focus.clone(), cx);
+        } else {
+            // Nothing was accepted: keep the card open so the answer stays
+            // recoverable instead of vanishing with the draft.
+            self.setup_question_reply = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_setup_question_reply(&mut self, cx: &mut Context<Self>) {
+        self.setup_question_reply_draft.cancel();
+        cx.notify();
+    }
+
+    pub(crate) fn approve_bot_setup(
+        &mut self,
+        chat_index: usize,
+        message_index: usize,
+        part_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.workspace.chats.get_mut(chat_index) else {
+            return;
+        };
+        let Some(Part::SetupApproval { resolved }) = chat
+            .messages
+            .get_mut(message_index)
+            .and_then(|message| message.parts.get_mut(part_index))
+        else {
+            return;
+        };
+        if resolved.is_some() {
+            return;
+        }
+        *resolved = Some("Approved — saving profile".into());
+        let Some(bot_id) = chat.bot else {
+            return;
+        };
+        let mut review_index = None;
+        for (index, message) in chat.messages.iter_mut().enumerate() {
+            let is_setup_interview = message.author == Author::Bot
+                && message.bot == Some(bot_id)
+                && message.parts.iter().any(|part| match part {
+                    Part::Text(text) => text.contains("AUCTERIS_PROFILE_REVIEW"),
+                    _ => false,
+                });
+            if is_setup_interview {
+                for part in &mut message.parts {
+                    if let Part::Text(text) = part {
+                        *text = text.replace("<!-- AUCTERIS_PROFILE_REVIEW -->", "");
+                    }
+                }
+                review_index = Some(index);
+            }
+        }
+        if let Some(index) = review_index
+            && let Some(message) = chat.messages.get_mut(index)
+        {
+            message.parts.push(Part::Text(
+                "\nApproved: please save the profile we just discussed.".into(),
+            ));
+        }
+        self.setup_approval_run = true;
+        self.persist_workspace();
+        self.submit(window, cx);
+    }
+
+    pub(crate) fn request_bot_setup_changes(
+        &mut self,
+        chat_index: usize,
+        message_index: usize,
+        part_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.workspace.chats.get_mut(chat_index) else {
+            return;
+        };
+        let Some(Part::SetupApproval { resolved }) = chat
+            .messages
+            .get_mut(message_index)
+            .and_then(|message| message.parts.get_mut(part_index))
+        else {
+            return;
+        };
+        if resolved.is_some() {
+            return;
+        }
+        *resolved = Some("Changes requested".into());
+        self.setup_approval_active = false;
+        let Some(bot_id) = chat.bot else {
+            return;
+        };
+        self.persist_workspace();
+        if let Some(chat_index) = self.chat_index_for_bot(bot_id)
+            && self.workspace.selected != chat_index
+        {
+            self.select_chat(chat_index, cx);
+        }
+        self.draft = "Please revise the proposed profile summary. I want these changes: ".into();
+        self.stash_draft();
+        let _ = window;
+        cx.notify();
+    }
+
+    pub(crate) fn choose_bot_setup(
+        &mut self,
+        chat_index: usize,
+        message_index: usize,
+        part_index: usize,
+        continue_setup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot_id) = self
+            .workspace
+            .chats
+            .get(chat_index)
+            .and_then(|chat| chat.bot)
+        else {
+            return;
+        };
+        let Some(status) = self.workspace.bot(bot_id).map(|bot| bot.setup_status) else {
+            return;
+        };
+        let Some((next, label)) = model::choose_bot_setup(status, continue_setup) else {
+            return;
+        };
+        if continue_setup && self.running() {
+            return;
+        }
+        let Some(Part::SetupChoice { resolved }) = self
+            .workspace
+            .chats
+            .get_mut(chat_index)
+            .and_then(|chat| chat.messages.get_mut(message_index))
+            .and_then(|message| message.parts.get_mut(part_index))
+        else {
+            return;
+        };
+        if resolved.is_some() {
+            return;
+        }
+        *resolved = Some(label.to_string());
+        if let Some(bot) = self.workspace.bot_mut(bot_id) {
+            bot.setup_status = next;
+            if !continue_setup {
+                bot.instructions = model::default_bot_instructions(&bot.role).into();
+            }
+        }
+        self.persist_workspace();
+        cx.notify();
+        if continue_setup {
+            self.start_bot_setup(bot_id, window, cx);
+        }
+    }
+
     pub(crate) fn add_allowed_folder(
         &mut self,
         bot_id: u32,
@@ -21,9 +273,7 @@ impl Shell {
         let Some(bot) = self.workspace.bot(bot_id) else {
             return;
         };
-        if !crate::application::engine::Engine::supports_scoped_folders(&bot.runtime)
-            || bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite
-        {
+        if bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite {
             return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -55,7 +305,7 @@ impl Shell {
                         return;
                     }
                     let value = path.to_string_lossy().to_string();
-                    if bot.allowed_folders.iter().any(|root| root == &value) {
+                    if bot.folder_grants.iter().any(|grant| grant.path == value) {
                         return;
                     }
                     this.dispatch(
@@ -185,6 +435,9 @@ impl Shell {
             if let Some(bot) = self.workspace.bot_mut(id) {
                 bot.name = form.name.clone().into();
                 bot.role = form.role.into();
+                bot.personality = form.personality.into();
+                bot.response_style = form.response_style.into();
+                bot.working_method = form.working_method.into();
                 bot.runtime = form.runtime.into();
                 bot.instructions = form.instructions.into();
                 bot.color = form.color;
@@ -222,19 +475,29 @@ impl Shell {
             &crate::infrastructure::storage::AppStorage::data_dir(),
             id,
         );
+        let default_instructions = model::default_bot_instructions(&form.role);
+        let welcome_text = format!(
+            "Hi, I'm {}. I'm ready to help as your {}. Would you like to continue setting me up now?",
+            form.name, form.role
+        );
         self.workspace.bots.push(Bot {
             id,
             pinned: false,
             name: form.name.clone().into(),
-            role: form.role.into(),
+            role: form.role.clone().into(),
             color: form.color,
             mascot: form.mascot,
+            setup_status: model::BotSetupStatus::WelcomePending,
             runtime: form.runtime.into(),
             presence: Presence::Resting,
             activity: "Ready".into(),
             folder: folder.to_string_lossy().to_string().into(),
             allowed_folders: Vec::new(),
-            instructions: form.instructions.into(),
+            folder_grants: Vec::new(),
+            personality: form.personality.into(),
+            response_style: form.response_style.into(),
+            working_method: form.working_method.into(),
+            instructions: default_instructions.into(),
             tokens: 0,
             context_limit: None,
             sandbox: SandboxLevel::WorkspaceWrite,
@@ -242,7 +505,7 @@ impl Shell {
         self.workspace.chats.push(Chat {
             id: chat_id,
             pinned: false,
-            title: form.name.into(),
+            title: form.name.clone().into(),
             bot: Some(id),
             members: Vec::new(),
             messages: Vec::new(),
@@ -250,6 +513,25 @@ impl Shell {
             time: model::timestamp_now(),
             session_id: None,
         });
+        self.workspace
+            .chats
+            .last_mut()
+            .unwrap()
+            .messages
+            .push(model::Message {
+                author: model::Author::Bot,
+                bot: Some(id),
+                parts: vec![
+                    model::Part::Text(welcome_text),
+                    model::Part::SetupChoice { resolved: None },
+                ],
+                time: model::timestamp_now(),
+                streaming: false,
+                duration_ms: None,
+                started_at: None,
+                activity_expanded: false,
+                stopped: false,
+            });
         self.stash_draft();
         self.workspace.selected = self.workspace.chats.len() - 1;
         self.restore_draft();

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/cli", "apps/desktop", "crates/core", "crates/harness"]
+members = ["apps/cli", "apps/desktop", "crates/core", "crates/harness", "crates/capabilities"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
@@ -43,8 +43,11 @@ unicode-segmentation = "1.12"
 [profile.dev]
 opt-level = 1
 
+# Dependencies build unoptimized in dev: this is the single biggest
+# compile-time win on this machine (gpui/temporal/tokio are heavy to
+# optimize). Bump to 1 only if the app feels too slow to run.
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 0
 
 [profile.release]
 lto = true

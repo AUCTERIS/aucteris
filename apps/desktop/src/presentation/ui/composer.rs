@@ -20,7 +20,12 @@ impl Shell {
         let empty = self.draft.is_empty();
         let running = self.running_here();
 
-        let placeholder = if name.is_empty() {
+        let replying_to_setup_question = self
+            .setup_question_reply
+            .is_some_and(|(chat_id, _, _)| self.workspace.chat().id == chat_id);
+        let placeholder = if replying_to_setup_question {
+            "Answer the bot’s setup question…".to_string()
+        } else if name.is_empty() {
             "Ask anything".to_string()
         } else {
             format!("Message {name}…")

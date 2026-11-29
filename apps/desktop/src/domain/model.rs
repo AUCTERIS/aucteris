@@ -110,6 +110,141 @@ impl MascotShape {
     }
 }
 
+/// Persistent access rights for one user-selected directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FolderGrant {
+    pub path: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+impl FolderGrant {
+    pub fn read_only(path: String) -> Self {
+        Self {
+            path,
+            read: true,
+            write: false,
+        }
+    }
+
+    pub fn permits(&self, path: &std::path::Path, write: bool) -> bool {
+        let Ok(root) = std::fs::canonicalize(&self.path) else {
+            return false;
+        };
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        target.starts_with(root) && if write { self.write } else { self.read }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSetupStatus {
+    WelcomePending,
+    InterviewInProgress,
+    #[default]
+    Complete,
+    Deferred,
+    Retryable,
+}
+
+pub fn choose_bot_setup(
+    status: BotSetupStatus,
+    continue_setup: bool,
+) -> Option<(BotSetupStatus, &'static str)> {
+    match (status, continue_setup) {
+        (
+            BotSetupStatus::WelcomePending | BotSetupStatus::Deferred | BotSetupStatus::Retryable,
+            true,
+        ) => Some((BotSetupStatus::InterviewInProgress, "Yes, continue setup")),
+        (
+            BotSetupStatus::WelcomePending | BotSetupStatus::Deferred | BotSetupStatus::Retryable,
+            false,
+        ) => Some((BotSetupStatus::Deferred, "No, later")),
+        _ => None,
+    }
+}
+
+pub fn answer_setup_question(part: &mut Part, answer: &str) -> bool {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return false;
+    }
+    let Part::SetupQuestion { answer: saved, .. } = part else {
+        return false;
+    };
+    if saved.is_some() {
+        return false;
+    }
+    *saved = Some(answer.to_string());
+    true
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::{BotSetupStatus, choose_bot_setup, default_bot_instructions};
+
+    #[test]
+    fn accepted_setup_cannot_be_started_twice() {
+        assert_eq!(
+            choose_bot_setup(BotSetupStatus::WelcomePending, true),
+            Some((BotSetupStatus::InterviewInProgress, "Yes, continue setup"))
+        );
+        assert_eq!(
+            choose_bot_setup(BotSetupStatus::InterviewInProgress, true),
+            None
+        );
+        assert_eq!(choose_bot_setup(BotSetupStatus::Complete, false), None);
+    }
+
+    #[test]
+    fn setup_question_rejects_empty_and_duplicate_answers() {
+        let mut question = super::Part::SetupQuestion {
+            question: "What tone?".into(),
+            answer: None,
+        };
+        assert!(!super::answer_setup_question(&mut question, "  "));
+        assert!(matches!(
+            question,
+            super::Part::SetupQuestion { answer: None, .. }
+        ));
+        assert!(super::answer_setup_question(&mut question, " Warm "));
+        assert!(
+            matches!(&question, super::Part::SetupQuestion { answer: Some(answer), .. } if answer == "Warm")
+        );
+        assert!(!super::answer_setup_question(
+            &mut question,
+            "Second answer"
+        ));
+    }
+
+    #[test]
+    fn declining_setup_defers_without_starting_runtime() {
+        assert_eq!(
+            choose_bot_setup(BotSetupStatus::WelcomePending, false),
+            Some((BotSetupStatus::Deferred, "No, later"))
+        );
+    }
+
+    #[test]
+    fn default_instructions_are_role_specific_and_do_not_claim_tools() {
+        let instructions = default_bot_instructions("Researcher");
+        assert!(instructions.contains("You are a Researcher"));
+        assert!(instructions.contains("do not claim tools or access you do not have"));
+    }
+}
+
+pub fn default_bot_instructions(role: &str) -> String {
+    format!(
+        "You are a {}. Be helpful and clear, distinguish facts from uncertainty, and ask clarifying questions when needed. Respect the user's instructions and do not claim tools or access you do not have.",
+        if role.trim().is_empty() {
+            "general assistant"
+        } else {
+            role.trim()
+        }
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct Bot {
     pub id: u32,
@@ -121,6 +256,8 @@ pub struct Bot {
     pub color: usize,
     /// The bot's expressive shape from Grok Bot.
     pub mascot: MascotShape,
+    /// Aucteris-owned guided setup lifecycle; legacy bots are already configured.
+    pub setup_status: BotSetupStatus,
     /// Stable runtime identifier selected from installed agent CLIs.
     pub runtime: SharedString,
     pub presence: Presence,
@@ -128,8 +265,16 @@ pub struct Bot {
     pub activity: SharedString,
     /// Private, automatically assigned workspace for this bot.
     pub folder: SharedString,
-    /// Additional user-approved directories available to this bot.
+    /// Additional user-approved directories available to this bot (legacy/UI mirror).
     pub allowed_folders: Vec<String>,
+    /// Explicit per-directory rights. Legacy paths are migrated as read-only.
+    pub folder_grants: Vec<FolderGrant>,
+    /// Stable character traits that guide how the bot behaves.
+    pub personality: SharedString,
+    /// Preferred answer format and communication style.
+    pub response_style: SharedString,
+    /// Preferred approach to carrying out tasks.
+    pub working_method: SharedString,
     pub instructions: SharedString,
     pub tokens: u64,
     /// Last context-window limit the runtime reported for this bot's
@@ -199,6 +344,19 @@ pub enum Part {
         /// Index of the additional "allow and add folder" choice, if any.
         grant_folder_choice: Option<usize>,
         resolved: Option<String>,
+    },
+    /// Local welcome choice for the guided bot setup; not a runtime permission/question.
+    SetupChoice {
+        resolved: Option<String>,
+    },
+    /// Local confirmation for a proposed bot profile; never a runtime question.
+    SetupApproval {
+        resolved: Option<String>,
+    },
+    /// Local question card for Aucteris' guided bot setup interview.
+    SetupQuestion {
+        question: String,
+        answer: Option<String>,
     },
     /// A question the agent asked and is blocked on. One card per question.
     Question {
@@ -299,6 +457,24 @@ impl Message {
                     out.push_str(detail);
                     if let Some(resolved) = resolved {
                         out.push(' ');
+                        out.push_str(resolved);
+                    }
+                }
+                Part::SetupQuestion { question, answer } => {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(question);
+                    if let Some(answer) = answer {
+                        out.push(' ');
+                        out.push_str(answer);
+                    }
+                }
+                Part::SetupChoice { resolved } | Part::SetupApproval { resolved } => {
+                    if let Some(resolved) = resolved {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
                         out.push_str(resolved);
                     }
                 }
@@ -493,6 +669,96 @@ impl Workspace {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCategory {
+    Skill,
+    Mcp,
+    Tool,
+}
+
+impl ToolCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Skill => "Skills",
+            Self::Mcp => "MCP",
+            Self::Tool => "Tools",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedTool {
+    pub name: String,
+    pub category: ToolCategory,
+}
+
+impl Workspace {
+    /// Unique, user-facing tools observed in this bot's saved conversations.
+    /// This is usage history, not a claim that the tool is currently enabled.
+    pub fn tools_used_by_bot(&self, bot_id: u32) -> Vec<ObservedTool> {
+        let mut tools = Vec::new();
+        for chat in &self.chats {
+            for message in &chat.messages {
+                if message.author != Author::Bot || message.bot != Some(bot_id) {
+                    continue;
+                }
+                for part in &message.parts {
+                    let Part::Tool { label, detail, .. } = part else {
+                        continue;
+                    };
+                    let skill = detail.as_deref().and_then(observed_skill_name);
+                    if is_internal_tool(label, detail.as_deref()) && skill.is_none() {
+                        continue;
+                    }
+                    let label_name = label
+                        .trim()
+                        .strip_prefix("Using skill: ")
+                        .or_else(|| label.trim().strip_prefix("Using Skill: "));
+                    let name = skill
+                        .as_deref()
+                        .or(label_name)
+                        .unwrap_or_else(|| label.trim());
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let normalized = name.to_ascii_lowercase();
+                    let category = if skill.is_some() || label_name.is_some() {
+                        ToolCategory::Skill
+                    } else if normalized.starts_with("using ") {
+                        ToolCategory::Mcp
+                    } else {
+                        ToolCategory::Tool
+                    };
+                    if !tools.iter().any(|tool: &ObservedTool| {
+                        tool.category == category && tool.name.eq_ignore_ascii_case(name)
+                    }) {
+                        tools.push(ObservedTool {
+                            name: name.to_string(),
+                            category,
+                        });
+                    }
+                }
+            }
+        }
+        tools.sort_by_key(|tool| (tool.category as u8, tool.name.to_ascii_lowercase()));
+        tools
+    }
+}
+
+fn observed_skill_name(detail: &str) -> Option<String> {
+    let normalized = detail.replace('\\', "/");
+    let mut segments = normalized.split('/');
+    while let Some(segment) = segments.next() {
+        if segment.eq_ignore_ascii_case("skills") {
+            return segments
+                .find(|name| !name.is_empty())
+                .filter(|name| !name.eq_ignore_ascii_case("SKILL.md"))
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
 impl Workspace {
     pub fn empty() -> Self {
         Self {
@@ -571,6 +837,69 @@ impl Default for Settings {
 mod tests {
     use super::*;
 
+    #[test]
+    fn workspace_tool_inventory_deduplicates_and_ignores_internal_tools() {
+        let tool = |label: &str, detail: Option<&str>| Part::Tool {
+            icon: "bot",
+            label: label.to_string(),
+            detail: detail.map(str::to_string),
+            done: true,
+            failed: false,
+            result: None,
+            duration_ms: None,
+            started_at: None,
+        };
+        let mut workspace = Workspace::empty();
+        workspace.chats.push(Chat {
+            id: 1,
+            pinned: false,
+            title: "Research".into(),
+            bot: Some(1),
+            members: Vec::new(),
+            messages: vec![Message {
+                author: Author::Bot,
+                bot: Some(1),
+                parts: vec![
+                    tool("Searching the web", None),
+                    tool("Searching the web", None),
+                    tool("Using Notion", None),
+                    tool(
+                        "Running a command",
+                        Some(".claude/skills/research/SKILL.md"),
+                    ),
+                ],
+                time: "now".into(),
+                streaming: false,
+                duration_ms: None,
+                started_at: None,
+                activity_expanded: false,
+                stopped: false,
+            }],
+            preview: String::new().into(),
+            time: "now".into(),
+            session_id: None,
+        });
+
+        assert_eq!(
+            workspace.tools_used_by_bot(1),
+            vec![
+                ObservedTool {
+                    name: "research".to_string(),
+                    category: ToolCategory::Skill,
+                },
+                ObservedTool {
+                    name: "Using Notion".to_string(),
+                    category: ToolCategory::Mcp,
+                },
+                ObservedTool {
+                    name: "Searching the web".to_string(),
+                    category: ToolCategory::Tool,
+                },
+            ]
+        );
+        assert!(workspace.tools_used_by_bot(2).is_empty());
+    }
+
     fn reply_with_running_tool() -> Message {
         Message {
             author: Author::Bot,
@@ -592,6 +921,21 @@ mod tests {
             activity_expanded: false,
             stopped: false,
         }
+    }
+
+    #[test]
+    fn folder_grant_distinguishes_read_and_write_and_rejects_outside_paths() {
+        let root = std::env::temp_dir().join(format!("aucteris-grant-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("aucteris-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("inside"), "x").unwrap();
+        std::fs::write(&outside, "x").unwrap();
+        let grant = FolderGrant::read_only(root.to_string_lossy().into_owned());
+        assert!(grant.permits(&root.join("inside"), false));
+        assert!(!grant.permits(&root.join("inside"), true));
+        assert!(!grant.permits(&outside, false));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(outside);
     }
 
     #[test]

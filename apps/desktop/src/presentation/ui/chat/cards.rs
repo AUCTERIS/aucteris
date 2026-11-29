@@ -68,9 +68,11 @@ impl Shell {
                 });
             if let (Some(bot_id), Some(folder)) = (bot_id, folder)
                 && let Some(bot) = self.workspace.bot_mut(bot_id)
-                && !bot.allowed_folders.contains(&folder)
+                && !bot.folder_grants.iter().any(|grant| grant.path == folder)
             {
-                bot.allowed_folders.push(folder);
+                bot.allowed_folders.push(folder.clone());
+                bot.folder_grants
+                    .push(crate::domain::model::FolderGrant::read_only(folder));
             }
         }
         self.resume_after_answer();
@@ -237,6 +239,319 @@ impl Shell {
         part: &Part,
     ) -> AnyElement {
         match part {
+            Part::SetupQuestion { question, answer } => {
+                let answered = answer.is_some();
+                let chat_id = self.workspace.chats.get(chat_index).map(|chat| chat.id);
+                let replying = chat_id.is_some_and(|chat_id| {
+                    self.setup_question_reply_draft.target()
+                        == Some((chat_id, message_index, part_index))
+                });
+                let answer_text = answer.clone();
+                let can_reply = !answered
+                    && !self.running()
+                    && self
+                        .workspace
+                        .chats
+                        .get(chat_index)
+                        .and_then(|chat| chat.bot)
+                        .and_then(|id| self.workspace.bot(id))
+                        .is_some_and(|bot| {
+                            bot.setup_status
+                                == crate::domain::model::BotSetupStatus::InterviewInProgress
+                        });
+                div()
+                    .id(("setup-question-card", message_index * 32 + part_index))
+                    .w(px(metrics::CARD_WIDTH))
+                    .max_w(px(metrics::BUBBLE_MAX_WIDTH))
+                    .p(px(metrics::CARD_INSET))
+                    .rounded(px(metrics::RADIUS_BUBBLE))
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(metrics::SPACE_2))
+                    .child(div().text_size(px(typo::TINY)).text_color(theme.ink_tertiary).child("BOT SETUP · QUESTION"))
+                    .child(div().text_size(px(typo::BODY)).text_color(theme.ink).child(question.clone()))
+                    .when_some(answer_text, |this, answer| {
+                        this.child(div().p(px(metrics::SPACE_2)).rounded(px(metrics::RADIUS_CONTROL)).bg(theme.inset).text_size(px(typo::META)).text_color(theme.ink_secondary).child(answer))
+                    })
+                    .when(can_reply && !replying, |this| {
+                        this.child(
+                            div()
+                                .id(("setup-question-reply", message_index * 32 + part_index))
+                                .role(gpui::Role::Button)
+                                .aria_label("Reply to setup question")
+                                .tab_index(0)
+                                .h(px(metrics::MENU_ROW))
+                                .px(px(metrics::SPACE_3))
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .text_color(theme.on_accent)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(typo::META))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.dispatch(
+                                        crate::presentation::ui::action::UiAction::ReplyToSetupQuestion {
+                                            chat: chat_index,
+                                            message: message_index,
+                                            part: part_index,
+                                        },
+                                        cx,
+                                    );
+                                    window.focus(&this.setup_question_reply_focus.clone(), cx);
+                                }))
+                                .child("Reply"),
+                        )
+                    })
+                    .when(can_reply && replying, |this| {
+                        let answer = self.setup_question_reply_draft.text().to_string();
+                        let empty = answer.is_empty();
+                        let send_enabled = !answer.trim().is_empty();
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(metrics::SPACE_2))
+                                .child(
+                                    div()
+                                        .id(("setup-question-reply-input", message_index * 32 + part_index))
+                                        .w_full()
+                                        .min_h(px(metrics::CONTROL_LG))
+                                        .px(px(metrics::SPACE_3))
+                                        .py(px(metrics::SPACE_2))
+                                        .rounded(px(metrics::RADIUS_CONTROL))
+                                        .bg(theme.inset)
+                                        .border_1()
+                                        .border_color(theme.hairline)
+                                        .track_focus(&self.setup_question_reply_focus)
+                                        .tab_index(0)
+                                        .cursor_text()
+                                        .flex()
+                                        .items_start()
+                                        .overflow_hidden()
+                                        .font_family(theme.font_sans.clone())
+                                        .text_size(px(typo::BODY))
+                                        .text_color(if empty { theme.ink_tertiary } else { theme.ink })
+                                        .on_click(cx.listener(|this, _event, window, cx| {
+                                            window.focus(&this.setup_question_reply_focus.clone(), cx);
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(Self::on_setup_question_reply_key))
+                                        .child(div().min_w(px(metrics::ZERO)).child(if empty {
+                                            "Type your answer…".to_string()
+                                        } else {
+                                            answer.clone()
+                                        }))
+                                        .when(self.caret_visible, |this| {
+                                            this.child(
+                                                div()
+                                                    .w(px(metrics::PX_1))
+                                                    .h(px(metrics::PX_18))
+                                                    .flex_shrink_0()
+                                                    .bg(theme.ink_secondary),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(metrics::SPACE_2))
+                                        .child(
+                                            div()
+                                                .id(("setup-question-send", message_index * 32 + part_index))
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Send setup answer")
+                                                .tab_index(0)
+                                                .h(px(metrics::MENU_ROW))
+                                                .px(px(metrics::SPACE_3))
+                                                .rounded_full()
+                                                .bg(theme.accent)
+                                                .text_color(theme.on_accent)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(typo::META))
+                                                .when(!send_enabled, |this| this.opacity(0.35))
+                                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                                    this.submit_setup_question_reply(
+                                                        chat_index,
+                                                        message_index,
+                                                        part_index,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Envoyer"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("setup-question-cancel", message_index * 32 + part_index))
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Cancel setup answer")
+                                                .tab_index(0)
+                                                .h(px(metrics::MENU_ROW))
+                                                .px(px(metrics::SPACE_3))
+                                                .rounded_full()
+                                                .bg(theme.inset)
+                                                .text_color(theme.ink_secondary)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(typo::META))
+                                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                                    this.dispatch(
+                                                        crate::presentation::ui::action::UiAction::CancelSetupQuestionReply,
+                                                        cx,
+                                                    );
+                                                    window.focus(&this.focus.clone(), cx);
+                                                }))
+                                                .child("Annuler"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Part::SetupChoice { resolved } | Part::SetupApproval { resolved } => {
+                let resolution = resolved.clone();
+                let pending = resolved.is_none();
+                let approval = matches!(part, Part::SetupApproval { .. });
+                let hover = theme.hover_wash();
+                div()
+                    .id(("setup-choice-card", message_index * 32 + part_index))
+                    .w(px(metrics::CARD_WIDTH))
+                    .max_w(px(metrics::BUBBLE_MAX_WIDTH))
+                    .p(px(metrics::CARD_INSET))
+                    .rounded(px(metrics::RADIUS_BUBBLE))
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(metrics::SPACE_2))
+                    .when_some(resolution, |this, label| {
+                        this.child(
+                            div()
+                                .text_size(px(typo::META))
+                                .text_color(theme.success)
+                                .child(label),
+                        )
+                    })
+                    .when(pending, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(typo::TINY))
+                                .text_color(theme.ink_tertiary)
+                                .child(if approval {
+                                    "Review the proposed profile before Aucteris saves it."
+                                } else {
+                                    "Continue now, or keep the basic setup and do this later."
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(metrics::SPACE_2))
+                                .child(
+                                    div()
+                                        .id(("setup-yes", message_index * 32 + part_index))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(if approval {
+                                            "Approve profile and save"
+                                        } else {
+                                            "Yes, continue setup"
+                                        })
+                                        .tab_index(0)
+                                        .h(px(metrics::MENU_ROW))
+                                        .px(px(metrics::SPACE_3))
+                                        .rounded_full()
+                                        .bg(theme.accent)
+                                        .text_color(theme.on_accent)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(typo::META))
+                                        .on_click(cx.listener(move |this, _event, window, cx| {
+                                            if approval {
+                                                this.approve_bot_setup(
+                                                    chat_index,
+                                                    message_index,
+                                                    part_index,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.choose_bot_setup(
+                                                    chat_index,
+                                                    message_index,
+                                                    part_index,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(if approval {
+                                            "Approve and save"
+                                        } else {
+                                            "Yes, continue setup"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("setup-later", message_index * 32 + part_index))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(if approval {
+                                            "Request profile changes"
+                                        } else {
+                                            "No, later"
+                                        })
+                                        .tab_index(0)
+                                        .h(px(metrics::MENU_ROW))
+                                        .px(px(metrics::SPACE_3))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(theme.hairline)
+                                        .text_color(theme.ink_secondary)
+                                        .hover(move |style| style.bg(hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(typo::META))
+                                        .on_click(cx.listener(move |this, _event, window, cx| {
+                                            if approval {
+                                                this.request_bot_setup_changes(
+                                                    chat_index,
+                                                    message_index,
+                                                    part_index,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.choose_bot_setup(
+                                                    chat_index,
+                                                    message_index,
+                                                    part_index,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(if approval {
+                                            "Request changes"
+                                        } else {
+                                            "No, later"
+                                        }),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             Part::Approval {
                 kicker,
                 title,

@@ -61,6 +61,12 @@ pub enum UiAction {
         message: usize,
         part: usize,
     },
+    ReplyToSetupQuestion {
+        chat: usize,
+        message: usize,
+        part: usize,
+    },
+    CancelSetupQuestionReply,
     SetMode(Mode),
     ToggleSendOnEnter,
     ToggleRuntimeVisibility(String),
@@ -74,6 +80,12 @@ pub enum UiAction {
     RemoveAllowedFolder {
         bot: u32,
         index: usize,
+    },
+    SetFolderRights {
+        bot: u32,
+        index: usize,
+        read: bool,
+        write: bool,
     },
     SetBotSandbox {
         bot: u32,
@@ -152,6 +164,12 @@ impl Shell {
                 message,
                 part,
             } => self.answer_question_multi(chat, message, part, cx),
+            UiAction::ReplyToSetupQuestion {
+                chat,
+                message,
+                part,
+            } => self.reply_to_setup_question(chat, message, part, cx),
+            UiAction::CancelSetupQuestionReply => self.cancel_setup_question_reply(cx),
             UiAction::SetMode(mode) => self.set_mode(mode, cx),
             UiAction::ToggleSendOnEnter => {
                 self.settings.send_on_enter = !self.settings.send_on_enter;
@@ -226,10 +244,15 @@ impl Shell {
             }
             UiAction::DeleteContextTarget(target) => self.delete_context_target(target, cx),
             UiAction::AddAllowedFolder { bot, path } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
                 if let Some(bot) = self.workspace.bot_mut(bot)
-                    && !bot.allowed_folders.contains(&path)
+                    && !bot.folder_grants.iter().any(|grant| grant.path == path)
                 {
-                    bot.allowed_folders.push(path);
+                    bot.allowed_folders.push(path.clone());
+                    bot.folder_grants
+                        .push(crate::domain::model::FolderGrant::read_only(path));
                     cx.notify();
                 }
             }
@@ -238,13 +261,34 @@ impl Shell {
                     self.stop_run_without_persist(cx);
                 }
                 if let Some(bot) = self.workspace.bot_mut(bot)
-                    && index < bot.allowed_folders.len()
+                    && index < bot.folder_grants.len()
                 {
-                    bot.allowed_folders.remove(index);
+                    let removed = bot.folder_grants.remove(index);
+                    bot.allowed_folders.retain(|path| path != &removed.path);
+                    cx.notify();
+                }
+            }
+            UiAction::SetFolderRights {
+                bot,
+                index,
+                read,
+                write,
+            } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
+                if let Some(bot) = self.workspace.bot_mut(bot)
+                    && let Some(grant) = bot.folder_grants.get_mut(index)
+                {
+                    grant.read = read;
+                    grant.write = write;
                     cx.notify();
                 }
             }
             UiAction::SetBotSandbox { bot, sandbox } => {
+                if self.run_bot == Some(bot) {
+                    self.stop_run_without_persist(cx);
+                }
                 if let Some(bot) = self.workspace.bot_mut(bot) {
                     bot.sandbox = sandbox;
                 }

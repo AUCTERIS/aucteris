@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::application::engine;
-use crate::domain::model::{AppearancePreference, Settings, Workspace};
+use crate::domain::model::{self, AppearancePreference, Settings, Workspace};
 use crate::infrastructure::storage::AppStorage;
 use crate::presentation::theme::{Appearance, Theme, metrics, text as typo};
 use crate::presentation::ui::dialog::{Dialog, ProviderPicker};
@@ -23,6 +23,36 @@ use aucteris_harness::komet_proto::{PermissionChoice, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(test)]
+mod setup_question_reply_tests {
+    use super::SetupQuestionReplyDraft;
+
+    #[test]
+    fn reply_draft_is_bound_to_one_card_and_cancel_clears_only_its_text() {
+        let mut reply = SetupQuestionReplyDraft::default();
+        reply.open(42, 2, 1);
+        reply.set_text("A friendly tone".into());
+        assert_eq!(reply.target(), Some((42, 2, 1)));
+        assert_eq!(reply.text(), "A friendly tone");
+
+        reply.cancel();
+        assert_eq!(reply.target(), None);
+        assert_eq!(reply.text(), "");
+    }
+
+    #[test]
+    fn reply_draft_refuses_blank_or_wrong_target_submissions() {
+        let mut reply = SetupQuestionReplyDraft::default();
+        reply.open(42, 2, 1);
+        assert!(!reply.can_submit(42, 2, 1));
+        reply.set_text("   ".into());
+        assert!(!reply.can_submit(42, 2, 1));
+        reply.set_text("A friendly tone".into());
+        assert!(!reply.can_submit(42, 3, 1));
+        assert!(reply.can_submit(42, 2, 1));
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ContextTarget {
@@ -32,6 +62,40 @@ pub(crate) enum ContextTarget {
 
 fn show_right_panel(panel_open: bool, window_width: f32) -> bool {
     panel_open && window_width >= metrics::PANEL_COLLAPSE_WIDTH
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SetupQuestionReplyDraft {
+    target: Option<(u32, usize, usize)>,
+    text: String,
+}
+
+impl SetupQuestionReplyDraft {
+    pub(crate) fn open(&mut self, chat_id: u32, message: usize, part: usize) {
+        self.target = Some((chat_id, message, part));
+        self.text.clear();
+    }
+
+    pub(crate) fn target(&self) -> Option<(u32, usize, usize)> {
+        self.target
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn set_text(&mut self, text: String) {
+        self.text = text;
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.target = None;
+        self.text.clear();
+    }
+
+    pub(crate) fn can_submit(&self, chat_id: u32, message: usize, part: usize) -> bool {
+        self.target == Some((chat_id, message, part)) && !self.text.trim().is_empty()
+    }
 }
 
 pub struct Shell {
@@ -86,6 +150,17 @@ pub struct Shell {
     pub(crate) run_bot: Option<u32>,
     /// Chat whose run is in flight. Runs are per chat, not global.
     pub(crate) run_chat: Option<u32>,
+    /// Bot whose current run is the profile onboarding interview.
+    pub(crate) setup_run_bot: Option<u32>,
+    pub(crate) setup_approval_run: bool,
+    pub(crate) setup_approval_active: bool,
+    /// Setup question answer currently being composed inside its card.
+    pub(crate) setup_question_reply_draft: SetupQuestionReplyDraft,
+    /// Focus target for the card's inline answer field, kept apart from the
+    /// composer so typing there never disturbs the ordinary draft.
+    pub(crate) setup_question_reply_focus: FocusHandle,
+    /// Setup question whose submission is being routed through the setup run.
+    pub(crate) setup_question_reply: Option<(u32, usize, usize)>,
     /// The line the status strip shows while a run is live.
     pub(crate) status: Option<SharedString>,
     /// Question waiting for a typed answer from the composer.
@@ -100,7 +175,31 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let storage = AppStorage::new(engine.data_dir());
-        let (workspace, settings) = storage.load();
+        let (mut workspace, settings) = storage.load();
+        let active_setup_bots: Vec<u32> = workspace
+            .bots
+            .iter()
+            .filter(|bot| bot.setup_status == model::BotSetupStatus::InterviewInProgress)
+            .map(|bot| bot.id)
+            .collect();
+        for chat in &mut workspace.chats {
+            let setup_bot = chat
+                .bot
+                .is_some_and(|bot_id| active_setup_bots.contains(&bot_id));
+            if !setup_bot {
+                continue;
+            }
+            for message in &mut chat.messages {
+                if message.author == model::Author::Bot
+                    && !message.streaming
+                    && message.parts.iter().any(|part| {
+                        matches!(part, model::Part::Text(text) if text.contains("```aucteris-setup-question"))
+                    })
+                {
+                    run::convert_setup_question_message(message);
+                }
+            }
+        }
         let appearance = match settings.appearance {
             Some(AppearancePreference::Dark) => Appearance::Dark,
             Some(AppearancePreference::Light) => Appearance::Light,
@@ -174,6 +273,12 @@ impl Shell {
             run_task: None,
             run_bot: None,
             run_chat: None,
+            setup_run_bot: None,
+            setup_approval_run: false,
+            setup_approval_active: false,
+            setup_question_reply_draft: SetupQuestionReplyDraft::default(),
+            setup_question_reply_focus: cx.focus_handle(),
+            setup_question_reply: None,
             status: None,
             free_text_question: None,
             focus_pending: true,
