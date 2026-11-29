@@ -58,7 +58,7 @@ pub fn build_report(store: &Store, mission_id: &str) -> Result<String> {
     }
     writeln!(md)?;
 
-    writeln!(md, "## Independent verification (run by Aucteris)")?;
+    writeln!(md, "## Independent verification (run by Octelis)")?;
     let mut verified = false;
     for e in &evidence {
         if let Evidence::VerificationResult {

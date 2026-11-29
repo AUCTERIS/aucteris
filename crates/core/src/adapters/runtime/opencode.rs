@@ -108,7 +108,7 @@ impl RuntimeAdapter for OpenCodeAdapter {
             limitations: vec![
                 "no runtime-level sandbox measured; relies on engine bwrap sandbox".into(),
                 "provider/model resolved by user opencode config — quality and quota are provider-dependent".into(),
-                "tool calls are not mediated by Aucteris".into(),
+                "tool calls are not mediated by Octelis".into(),
             ],
         }
     }

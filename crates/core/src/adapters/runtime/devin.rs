@@ -115,7 +115,7 @@ impl RuntimeAdapter for DevinAdapter {
             limitations: vec![
                 "print mode emits plain text only: no tool-call events, no usage accounting".into(),
                 "--permission-mode dangerous auto-approves all tools; fs confinement relies on the engine bwrap sandbox".into(),
-                "tool calls are not mediated by Aucteris".into(),
+                "tool calls are not mediated by Octelis".into(),
             ],
         }
     }

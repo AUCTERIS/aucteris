@@ -4,7 +4,7 @@
 //! that look interactive are interactive — each one changes something and the
 //! change is visible immediately.
 
-use aucteris_harness::komet_proto::SandboxLevel;
+use aucteris_harness::protocol::SandboxLevel;
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, div,
     prelude::*, px,
@@ -19,12 +19,12 @@ fn permission_toggle(
     bot: u32,
     index: usize,
     label: &'static str,
+    write: bool,
     read_enabled: bool,
     write_enabled: bool,
     theme: &Theme,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
-    let write = label == "Write";
     let enabled = if write { write_enabled } else { read_enabled };
     div()
         .id((
@@ -52,7 +52,10 @@ fn permission_toggle(
                 cx,
             )
         }))
-        .child(format!("{label}: {}", if enabled { "On" } else { "Off" }))
+        .child(format!(
+            "{label}: {}",
+            if enabled { "Activé" } else { "Désactivé" }
+        ))
         .into_any_element()
 }
 
@@ -98,18 +101,18 @@ impl Shell {
                     let levels = [
                         (
                             SandboxLevel::ReadOnly,
-                            "Read only",
-                            "No writes. Effective filesystem limits depend on the runtime.",
+                            "Lecture seule",
+                            "Aucune écriture. Les limites effectives dépendent du runtime.",
                         ),
                         (
                             SandboxLevel::WorkspaceWrite,
-                            "Workspace write",
-                            "Workspace writing is the default. Selected-folder rights may be inactive for this runtime."
+                            "Écriture de l'espace de travail",
+                            "L'écriture dans l'espace de travail est le mode par défaut. Les droits des dossiers choisis peuvent être inactifs pour ce runtime."
                         ),
                         (
                             SandboxLevel::DangerFullAccess,
-                            "Full access",
-                            "Explicitly disables sandbox restrictions; only choose if you trust this runtime."
+                            "Accès complet",
+                            "Désactive explicitement les restrictions du bac à sable ; à choisir seulement si vous faites confiance à ce runtime."
                         ),
                     ];
                     let mut options: Vec<AnyElement> = Vec::new();
@@ -369,7 +372,7 @@ impl Shell {
                 div()
                     .text_size(px(typo::BODY))
                     .text_color(theme.ink_secondary)
-                    .child("Private workspace"),
+                    .child("Espace de travail privé"),
             )
             .child(
                 div()
@@ -414,7 +417,8 @@ impl Shell {
                     .child(permission_toggle(
                         bot_id,
                         index,
-                        "Read",
+                        "Lecture",
+                        false,
                         grant.read,
                         grant.write,
                         theme,
@@ -423,7 +427,8 @@ impl Shell {
                     .child(permission_toggle(
                         bot_id,
                         index,
-                        "Write",
+                        "Écriture",
+                        true,
                         grant.read,
                         grant.write,
                         theme,
@@ -468,15 +473,19 @@ impl Shell {
                 }))
             })
             .child(widgets::icon("plus", 13.0, theme.ink_secondary))
-            .child("Add folder");
+            .child("Ajouter un dossier");
         let allowed_section = div()
             .flex()
             .flex_col()
             .gap(px(metrics::SPACE_1))
-            .child(widgets::section_label("Allowed folders", theme))
+            .child(widgets::section_label("Dossiers autorisés", theme))
             .children(allowed_rows)
             .child(div().text_size(px(typo::TINY)).text_color(if scoped_folders_active { theme.success } else { theme.warning }).child(
-                if scoped_folders_active { "Folder rights are enforced by this runtime." } else { "Saved folder rights are inactive: this runtime cannot guarantee selected-path confinement, including through shell commands." }
+                if scoped_folders_active {
+                    "Les droits des dossiers sont appliqués par ce runtime."
+                } else {
+                    "Droits de dossiers inactifs : ce runtime ne peut pas garantir le confinement aux chemins choisis, y compris via les commandes shell."
+                }
             ))
             .when(folder_grants.is_empty(), |this| {
                 this.child(
@@ -484,11 +493,11 @@ impl Shell {
                         .text_size(px(typo::TINY))
                         .text_color(theme.ink_tertiary)
                         .child(if can_add_folders {
-                            "No additional folders"
+                            "Aucun dossier supplémentaire"
                         } else if bot.sandbox != SandboxLevel::WorkspaceWrite {
-                            "Set permission level to Workspace write to configure folder rights"
+                            "Passez le niveau de permission à Écriture de l'espace de travail pour configurer des dossiers"
                         } else {
-                            "No additional folders configured"
+                            "Aucun dossier supplémentaire configuré"
                         }),
                 )
             })
@@ -514,6 +523,116 @@ impl Shell {
             },
         );
 
+        let queue_rows: Vec<AnyElement> = self
+            .workspace
+            .queue
+            .iter()
+            .filter(|item| item.bot == bot_id)
+            .map(|item| {
+                let title = self
+                    .workspace
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == item.chat)
+                    .map(|chat| chat.title.to_string())
+                    .unwrap_or_else(|| "Chat supprimé".to_string());
+                let id = item.id;
+                let paused = item.paused;
+                let toggle_label = if paused { "Reprendre" } else { "Pause" };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .child(format!(
+                                "{title}  ·  {}",
+                                if paused { "en pause" } else { "en attente" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(("queue-toggle", id as usize))
+                            .h(px(metrics::CONTROL_SM))
+                            .px(px(metrics::SPACE_2))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metrics::RADIUS_CONTROL))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.hover_wash()))
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_secondary)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let action = if paused {
+                                    crate::presentation::ui::action::UiAction::ResumeQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                } else {
+                                    crate::presentation::ui::action::UiAction::PauseQueuedRun {
+                                        bot: bot_id,
+                                        id,
+                                    }
+                                };
+                                this.dispatch(action, cx)
+                            }))
+                            .child(toggle_label),
+                    )
+                    .child(widgets::icon_button(
+                        ("cancel-queued", id as usize),
+                        "x",
+                        "Cancel queued turn",
+                        theme,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.dispatch(
+                                crate::presentation::ui::action::UiAction::CancelQueuedRun {
+                                    bot: bot_id,
+                                    id,
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let active_run = self.run_chat.and_then(|id| {
+            self.workspace
+                .chats
+                .iter()
+                .find(|chat| chat.id == id)
+                .map(|chat| chat.title.to_string())
+        });
+        let queue_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(widgets::section_label("File d'attente", theme))
+            .when_some(active_run, |this, title| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.success)
+                        .child(format!("Run actif : {title}")),
+                )
+            })
+            .children(queue_rows)
+            .when(
+                self.workspace.queue.iter().all(|item| item.bot != bot_id),
+                |this| {
+                    this.child(
+                        div()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child("Aucun tour en attente"),
+                    )
+                },
+            );
         let profile_sections = [
             ("Personality", bot.personality.as_ref()),
             ("Response style", bot.response_style.as_ref()),
@@ -686,6 +805,7 @@ impl Shell {
                             .child(folder_row),
                     )
                     .child(allowed_section)
+                    .child(queue_section)
                     .child(
                         div()
                             .flex()

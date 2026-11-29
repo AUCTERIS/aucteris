@@ -12,17 +12,16 @@
 //! supervision does NOT apply. The komet sandbox level is the boundary;
 //! every limitation is recorded on the attempt, never assumed.
 
+use crate::backend::{Backend, BackendEvent, RunControls, SteerMessage, UserInputAnswer};
+use crate::protocol::{
+    DoneStatus, PermissionChoice, PermissionKind, SandboxLevel, Scope, SessionRequest, ToolCall,
+};
 use anyhow::Result;
 use aucteris_core::runtime::{
     AdapterCapabilities, IsolationLevel, RunOutcome, RunRequest, RuntimeAdapter, RuntimeEvent,
 };
 use aucteris_core::sandbox::SandboxMounts;
 use futures::StreamExt;
-use komet_harness::{CancellationToken, Harness, SteerMessage};
-use komet_proto::{
-    AgentEvent, DoneStatus, McpServerConfig, McpTransport, PermissionChoice, ResolvedMcpServer,
-    RunRequest as KometRunRequest, SandboxLevel, Scope,
-};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
@@ -31,6 +30,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// Mission runtime name → komet harness, for the runtimes core missions
 /// already know. Anything else stays on the supervised CLI adapters.
@@ -43,20 +43,20 @@ const SESSION_RUNTIMES: &[&str] = &["claude-code", "codex", "opencode", "devin",
 /// attempts; komet sandbox options are the boundary).
 pub fn register_session_adapters(registry: &mut aucteris_core::RuntimeRegistry) {
     for runtime in SESSION_RUNTIMES {
-        if let Some(harness) = crate::session::komet_backend(runtime) {
+        if let Some(harness) = crate::session::runtime_backend(runtime) {
             registry.register_shared(Arc::new(HarnessMissionAdapter::new(harness, runtime)));
         }
     }
 }
 
-/// `RuntimeAdapter` over one komet `Harness`.
+/// `RuntimeAdapter` over one local `Backend`.
 pub struct HarnessMissionAdapter {
-    harness: Arc<dyn Harness>,
+    harness: Arc<dyn Backend>,
     runtime: &'static str,
 }
 
 impl HarnessMissionAdapter {
-    pub fn new(harness: Arc<dyn Harness>, runtime: &'static str) -> Self {
+    pub fn new(harness: Arc<dyn Backend>, runtime: &'static str) -> Self {
         Self { harness, runtime }
     }
 }
@@ -112,7 +112,7 @@ impl HarnessMissionAdapter {
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&events_path)?);
 
         // Steering: drain the engine inbox on a dedicated thread into the
-        // komet steering mailbox (consumed at step/turn boundaries).
+        // backend steering mailbox (consumed at step/turn boundaries).
         let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(64);
         if let Some(inbox) = req.steering.clone() {
             std::thread::spawn(move || {
@@ -171,12 +171,12 @@ impl HarnessMissionAdapter {
         }
 
         let permission_seq = Arc::new(AtomicU64::new(1));
-        let controls = komet_harness::RunControls {
+        let controls = RunControls {
             // Missions have no question channel: answer empty rather than
             // hang the agent (recorded as a capability limitation).
-            request_input: Box::new(|_questions, _source| {
+            request_input: Box::new(|_questions| {
                 let (tx, rx) = oneshot::channel();
-                let _ = tx.send(Vec::<komet_proto::UserInputAnswer>::new());
+                let _ = tx.send(Vec::<UserInputAnswer>::new());
                 rx
             }),
             request_permission: permission_bridge(req.interactions.clone(), permission_seq),
@@ -185,58 +185,51 @@ impl HarnessMissionAdapter {
             env: Vec::new(),
         };
 
-        // Engine MCP plan (memory) rides komet's external-server slot as a
-        // stdio server; env/secrets are launch-only, never logged.
-        let mcp_external: Vec<ResolvedMcpServer> = req
+        // Engine MCP plan (memory) rides the external-server slot as a
+        // stdio server; env/secrets are launch-only, never logged. The local
+        // request keeps that slot opaque (JSON) so no source type leaks here.
+        let mcp_external: Vec<serde_json::Value> = req
             .mcp
             .iter()
             .map(|plan| {
                 let env: HashMap<String, String> = plan.env.iter().cloned().collect();
-                ResolvedMcpServer {
-                    config: McpServerConfig {
-                        id: plan.name.clone(),
-                        name: plan.name.clone(),
-                        enabled: true,
-                        transport: McpTransport::Stdio,
-                        command: Some(plan.command.clone()),
-                        args: Vec::new(),
-                        url: None,
-                        headers: HashMap::new(),
-                        env: env.clone(),
-                        always_load: true,
+                serde_json::json!({
+                    "config": {
+                        "id": plan.name,
+                        "name": plan.name,
+                        "enabled": true,
+                        "transport": "stdio",
+                        "command": plan.command,
+                        "args": [],
+                        "url": null,
+                        "headers": {},
+                        "env": env,
+                        "always_load": true,
                     },
-                    resolved_headers: HashMap::new(),
-                    resolved_env: env,
-                }
+                    "resolved_headers": {},
+                    "resolved_env": env,
+                })
             })
             .collect();
 
-        let komet_req = KometRunRequest {
+        let request = SessionRequest {
             prompt: req.prompt.clone(),
-            harness: None,
-            model: None,
-            reasoning: None,
-            model_options: Default::default(),
             cwd: req.workspace.display().to_string(),
-            // Mission workspaces are the confinement intent; komet's own
-            // sandbox level is the enforceable boundary on this path.
+            // Mission workspaces are the confinement intent; the backend's
+            // own sandbox level is the enforceable boundary on this path.
             sandbox: SandboxLevel::WorkspaceWrite,
-            sandbox_options: None,
             // No gate wired → the mission was pre-authorized as a batch
             // job; with a gate, every tool call asks first.
             auto_approve: req.interactions.is_none(),
             resume: req.resume_session.clone(),
-            attachments: Vec::new(),
-            worktree: None,
-            permission_timeout_ms: None,
             use_mcp: !mcp_external.is_empty(),
-            mcp: None,
             mcp_external,
+            ..SessionRequest::default()
         };
 
         let mut stream = self
             .harness
-            .run(komet_req, controls)
+            .run(request, controls)
             .await
             .map_err(|e| anyhow::anyhow!("harness run: {e}"))?;
 
@@ -276,13 +269,12 @@ impl HarnessMissionAdapter {
             writer.flush()?;
 
             match &event {
-                AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text } => {
+                BackendEvent::TextDelta { text } | BackendEvent::ReasoningDelta { text } => {
                     text_buf.push_str(text);
                 }
-                AgentEvent::SessionStarted {
+                BackendEvent::SessionStarted {
                     model,
                     session_id: sid,
-                    ..
                 } => {
                     session_id = Some(sid.clone());
                     if let Some(sink) = &req.event_sink {
@@ -291,7 +283,7 @@ impl HarnessMissionAdapter {
                         });
                     }
                 }
-                AgentEvent::ToolCall { call, .. } => {
+                BackendEvent::ToolCall { call } => {
                     tool_calls += 1;
                     flush_text!();
                     if let Some(sink) = &req.event_sink {
@@ -300,26 +292,22 @@ impl HarnessMissionAdapter {
                         });
                     }
                 }
-                AgentEvent::ToolResult { is_error, .. } => {
+                BackendEvent::ToolResult { is_error, .. } => {
                     flush_text!();
                     if let Some(sink) = &req.event_sink {
                         sink(RuntimeEvent::ToolResult { ok: !is_error });
                     }
                 }
-                AgentEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                    ..
-                } => {
-                    usage = Some((*input_tokens, *output_tokens));
+                BackendEvent::Usage { input, output, .. } => {
+                    usage = Some((*input, *output));
                     if let Some(sink) = &req.event_sink {
                         sink(RuntimeEvent::Usage {
-                            input_tokens: *input_tokens,
-                            output_tokens: *output_tokens,
+                            input_tokens: *input,
+                            output_tokens: *output,
                         });
                     }
                 }
-                AgentEvent::Error { message, .. } => {
+                BackendEvent::Error { message } => {
                     flush_text!();
                     if let Some(sink) = &req.event_sink {
                         sink(RuntimeEvent::Error {
@@ -327,12 +315,11 @@ impl HarnessMissionAdapter {
                         });
                     }
                 }
-                AgentEvent::Done {
+                BackendEvent::Done {
                     status: done_status,
-                    result,
                     error: done_error,
                     session_id: done_session,
-                    ..
+                    result,
                 } => {
                     status = *done_status;
                     assertion = result.clone();
@@ -380,32 +367,32 @@ impl HarnessMissionAdapter {
     }
 }
 
-/// Display name for a komet `ToolCall` (mission evidence stays coarse —
+/// Display name for a local `ToolCall` (mission evidence stays coarse —
 /// the raw JSONL carries the full call).
-fn tool_name(call: &komet_proto::ToolCall) -> String {
+fn tool_name(call: &ToolCall) -> String {
     match call {
-        komet_proto::ToolCall::Exec { .. } => "Bash".into(),
-        komet_proto::ToolCall::ReadFile { .. } => "Read".into(),
-        komet_proto::ToolCall::WriteFile { .. } => "Write".into(),
-        komet_proto::ToolCall::EditFile { .. } => "Edit".into(),
-        komet_proto::ToolCall::ApplyPatch { .. } => "Patch".into(),
-        komet_proto::ToolCall::Search { .. } => "Grep".into(),
-        komet_proto::ToolCall::Glob { .. } => "Glob".into(),
-        komet_proto::ToolCall::WebFetch { .. } => "Fetch".into(),
-        komet_proto::ToolCall::WebSearch { .. } => "Search".into(),
-        komet_proto::ToolCall::Todo { .. } => "Plan".into(),
-        komet_proto::ToolCall::Mcp { tool, .. } => tool.clone(),
-        komet_proto::ToolCall::Unknown { name, .. } => name.clone(),
+        ToolCall::Exec { .. } => "Bash".into(),
+        ToolCall::ReadFile { .. } => "Read".into(),
+        ToolCall::WriteFile { .. } => "Write".into(),
+        ToolCall::EditFile { .. } => "Edit".into(),
+        ToolCall::ApplyPatch { .. } => "Patch".into(),
+        ToolCall::Search { .. } => "Grep".into(),
+        ToolCall::Glob { .. } => "Glob".into(),
+        ToolCall::WebFetch { .. } => "Fetch".into(),
+        ToolCall::WebSearch { .. } => "Search".into(),
+        ToolCall::Todo { .. } => "Plan".into(),
+        ToolCall::Mcp { tool, .. } => tool.clone(),
+        ToolCall::Unknown { name, .. } => name.clone(),
     }
 }
 
-/// Bridge the engine approval gate into komet's permission callback.
+/// Bridge the engine approval gate into the backend permission callback.
 /// `AllowAlways` maps to chat scope — the narrowest honest interpretation
 /// for a batch mission (no repo-wide grants are invented).
 fn permission_bridge(
     interactions: Option<aucteris_core::runtime::ApprovalHandler>,
     seq: Arc<AtomicU64>,
-) -> komet_harness::RequestPermissionFn {
+) -> crate::backend::RequestPermissionFn {
     Box::new(move |kind, summary, choices, tool_call_id| {
         let (tx, rx) = oneshot::channel();
         let Some(handler) = interactions.clone() else {
@@ -436,11 +423,11 @@ fn permission_bridge(
     })
 }
 
-fn permission_kind_label(kind: &komet_proto::PermissionKind) -> String {
+fn permission_kind_label(kind: &PermissionKind) -> String {
     match kind {
-        komet_proto::PermissionKind::Tool { name } => format!("tool:{name}"),
-        komet_proto::PermissionKind::Command { .. } => "command".into(),
-        komet_proto::PermissionKind::FileWrite { .. } => "file_write".into(),
+        PermissionKind::Tool { name } => format!("tool:{name}"),
+        PermissionKind::Command { .. } => "command".into(),
+        PermissionKind::FileWrite { .. } => "file_write".into(),
     }
 }
 

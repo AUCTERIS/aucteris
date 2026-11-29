@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["apps/cli", "apps/desktop", "crates/core", "crates/harness", "crates/capabilities"]
+members = [
+    "apps/cli",
+    "apps/desktop",
+    "crates/core",
+    "crates/harness",
+    "crates/capabilities",
+    "crates/runtime",
+    "crates/runtime-proto",
+]
 default-members = ["apps/desktop"]
 
 [workspace.package]
@@ -20,10 +28,12 @@ futures = "0.3"
 futures-util = "0.3.34"
 gpui = { git = "https://github.com/jomvick/zed", rev = "e2ddcc6805f8c5088e62a60dfe517abcccd61a9a" }
 gpui_platform = { git = "https://github.com/jomvick/zed", rev = "e2ddcc6805f8c5088e62a60dfe517abcccd61a9a", features = ["wayland", "x11", "font-kit", "runtime_shaders"] }
-# Agent harness layer, pinned to a komet release: drives each CLI's native
-# wire (Claude stream-json, Codex app-server, ACP for opencode/devin/grok).
-komet-harness = { git = "https://github.com/jomvick/komet.git", rev = "5f7320d246e515c4d43af8a832c0b5a978749e4f" }
-komet-proto = { git = "https://github.com/jomvick/komet.git", rev = "5f7320d246e515c4d43af8a832c0b5a978749e4f" }
+# Runtime layer: drivers for each CLI's native wire (Claude stream-json,
+# Codex app-server, ACP for opencode/devin/grok) and the wire types they
+# speak. Vendored from the MIT-licensed komet reference implementation; see
+# crates/runtime/NOTICE.
+aucteris-runtime = { path = "crates/runtime" }
+aucteris-runtime-proto = { path = "crates/runtime-proto" }
 libc = "0.2"
 reqwest = "0.13"
 restate-sdk = { version = "0.13", features = ["reqwest-client"] }
@@ -31,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 temporalio-client = { version = "1.2.0", features = ["vendored-protox"] }
 temporalio-common = "1.2.0"
 temporalio-macros = "1.2.0"

@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use gpui::{Context, Window};
 
-use aucteris_harness::komet_proto::{PermissionChoice, PermissionKind};
+use aucteris_harness::protocol::{PermissionChoice, PermissionKind};
 
 use super::Shell;
 use super::{is_deny, permission_label};
 use crate::application::engine::{self, Action, EngineEvent};
-use crate::domain::model::{self, Author, Message, Part, Presence};
+use crate::domain::model::{self, Author, Message, Part, Presence, QueuedRun};
 
 impl Shell {
     // ---- the run ---------------------------------------------------------
@@ -51,7 +51,7 @@ impl Shell {
     fn submit_with_prompt(
         &mut self,
         forced_prompt: Option<String>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let selected_chat_id = self.workspace.chat().id;
@@ -130,7 +130,7 @@ impl Shell {
                 content
             }
         });
-        let mut user_parts = vec![Part::Text(user_text)];
+        let mut user_parts = vec![Part::Text(user_text.clone())];
         user_parts.extend(
             attachments
                 .iter()
@@ -147,53 +147,55 @@ impl Shell {
             return;
         }
         // A live run that supports steering takes the prompt as an injection
-        // into the same turn instead of starting a new one.
+        // into the same turn. Otherwise the turn waits in the bot's FIFO
+        // instead of being rejected: only one run is live at a time.
         if self.running() {
             let chat_id = self.workspace.chat().id;
-            if self.run_chat == Some(chat_id) {
-                if self.engine.can_steer(chat_id) && self.engine.steer(chat_id, prompt.clone()) {
-                    if self.commit_setup_question_answer(
-                        setup_question_reply,
-                        setup_question_answer.as_deref(),
-                    ) {
-                        self.setup_question_reply = None;
-                        self.setup_question_reply_draft.cancel();
-                    }
-                    self.clear_draft();
-                    self.workspace.chat_mut().messages.push(Message {
-                        author: Author::You,
-                        bot: None,
-                        parts: user_parts.clone(),
-                        time: model::timestamp_now(),
-                        streaming: false,
-                        duration_ms: None,
-                        started_at: None,
-                        activity_expanded: false,
-                        stopped: false,
-                    });
-                    self.workspace.replace_last_preview();
-                    self.persist_workspace();
-                    cx.notify();
+            if self.run_chat == Some(chat_id)
+                && self.engine.can_steer(chat_id)
+                && self.engine.steer(chat_id, prompt.clone())
+            {
+                if self.commit_setup_question_answer(
+                    setup_question_reply,
+                    setup_question_answer.as_deref(),
+                ) {
+                    self.setup_question_reply = None;
+                    self.setup_question_reply_draft.cancel();
                 }
-            } else {
-                // One run at a time: say why this chat cannot start another,
-                // and keep the draft so it can be sent once the run stops.
+                self.clear_draft();
                 self.workspace.chat_mut().messages.push(Message {
-                    author: Author::System,
+                    author: Author::You,
                     bot: None,
-                    parts: vec![Part::Text(
-                        "Another chat is still running. Stop it before sending here.".to_string(),
-                    )],
+                    parts: user_parts.clone(),
                     time: model::timestamp_now(),
                     streaming: false,
                     duration_ms: None,
                     started_at: None,
                     activity_expanded: false,
                     stopped: false,
+                    steered: true,
                 });
                 self.workspace.replace_last_preview();
                 self.persist_workspace();
-                self.scroll.scroll_to_bottom();
+                cx.notify();
+            } else if !setup_run && let Some(bot_id) = self.workspace.responder() {
+                self.enqueue_turn(chat_id, bot_id, prompt, user_text.clone(), attachments, cx);
+                self.clear_draft();
+                self.persist_workspace();
+            } else {
+                self.workspace.chat_mut().messages.push(Message {
+                    author: Author::You,
+                    bot: None,
+                    parts: user_parts.clone(),
+                    time: model::timestamp_now(),
+                    streaming: false,
+                    duration_ms: None,
+                    started_at: None,
+                    activity_expanded: false,
+                    stopped: false,
+                    steered: false,
+                });
+                self.workspace.replace_last_preview();
                 cx.notify();
             }
             return;
@@ -211,17 +213,60 @@ impl Shell {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             });
             self.workspace.replace_last_preview();
             self.persist_workspace();
             cx.notify();
             return;
         };
+        let chat_id = self.workspace.chat().id;
+        self.clear_draft();
+        self.start_run(
+            chat_id,
+            bot_id,
+            prompt,
+            attachments,
+            user_parts,
+            setup_run,
+            fresh_setup_run,
+            setup_question_reply,
+            setup_question_answer,
+            cx,
+        );
+    }
+    /// Start one turn in `chat_id`. Selection follows the run so the reply
+    /// is visible; queued turns reuse this path unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn start_run(
+        &mut self,
+        chat_id: u32,
+        bot_id: u32,
+        prompt: String,
+        attachments: Vec<String>,
+        user_parts: Vec<Part>,
+        setup_run: bool,
+        fresh_setup_run: bool,
+        setup_question_reply: Option<(u32, usize, usize)>,
+        setup_question_answer: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self
+            .workspace
+            .chats
+            .iter()
+            .position(|chat| chat.id == chat_id)
+        else {
+            return false;
+        };
+        self.stash_draft();
+        self.workspace.selected = index;
+        self.restore_draft();
         let Some(bot) = self.workspace.bot(bot_id) else {
-            return;
+            return false;
         };
         if setup_run && bot.setup_status != model::BotSetupStatus::InterviewInProgress {
-            return;
+            return false;
         }
         let run_config = engine::BotRunConfig {
             bot_id: bot.id,
@@ -239,6 +284,7 @@ impl Shell {
             } else {
                 self.workspace.chat().session_id.clone()
             },
+            attachments: attachments.clone(),
             sandbox: bot.sandbox,
             setup_interview: setup_run,
         };
@@ -257,6 +303,7 @@ impl Shell {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             });
             if setup_run && let Some(bot) = self.workspace.bot_mut(bot_id) {
                 bot.setup_status = model::BotSetupStatus::Retryable;
@@ -267,7 +314,7 @@ impl Shell {
             self.workspace.replace_last_preview();
             self.persist_workspace();
             cx.notify();
-            return;
+            return false;
         }
 
         if setup_question_reply.is_some() {
@@ -275,7 +322,7 @@ impl Shell {
                 setup_question_reply,
                 setup_question_answer.as_deref(),
             ) {
-                return;
+                return false;
             }
             self.setup_question_reply = None;
             self.setup_question_reply_draft.cancel();
@@ -292,6 +339,7 @@ impl Shell {
             started_at: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         });
         chat.messages.push(Message {
             author: Author::Bot,
@@ -303,6 +351,7 @@ impl Shell {
             started_at: Some(std::time::Instant::now()),
             activity_expanded: false,
             stopped: false,
+            steered: false,
         });
         if let Some(bot) = self.workspace.bot_mut(bot_id) {
             bot.presence = Presence::Working;
@@ -321,11 +370,10 @@ impl Shell {
         self.persist_workspace();
 
         let engine = Arc::clone(&self.engine);
-        let chat_id = self.workspace.chat().id;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         std::thread::spawn(move || engine.run_prompt(chat_id, run_config, prompt, sender));
 
-        self.run_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.run_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = receiver.recv().await {
                 let applied = this.update(cx, |shell, cx| {
                     match event {
@@ -342,7 +390,7 @@ impl Shell {
                             tool_call_id: _,
                         } => {
                             let (title, mut detail) = permission_copy(&kind, &summary);
-                            let grant_folder = folder_to_grant(&shell.workspace, bot_id, &kind);
+                            let folder_offer = folder_offer(&shell.workspace, bot_id, &kind);
                             // Persisted grants are managed only from the bot
                             // permission center; never let runtime-provided
                             // AllowAlways silently mutate its own grant store.
@@ -356,24 +404,34 @@ impl Shell {
                             if !choices.iter().any(is_deny) {
                                 buttons.push((
                                     permission_label(
-                                        &aucteris_harness::komet_proto::PermissionChoice::Deny,
+                                        &aucteris_harness::protocol::PermissionChoice::Deny,
                                     ),
-                                    aucteris_harness::komet_proto::PermissionChoice::Deny,
+                                    aucteris_harness::protocol::PermissionChoice::Deny,
                                 ));
                             }
-                            let grant_folder_choice = grant_folder.as_ref().map(|folder| {
-                                detail.push_str(&format!(
-                                    "\nApprove this folder for future runs: {folder}"
-                                ));
-                                let index = buttons.len();
-                                buttons.push((
-                                    "Allow and add folder".to_string(),
-                                    aucteris_harness::komet_proto::PermissionChoice::Allow,
-                                ));
-                                index
-                            });
+                            let grant_folder_choice = match folder_offer {
+                                FolderOffer::Grant(folder) => {
+                                    detail.push_str(&format!(
+                                        "\n{}{folder}",
+                                        model::GRANT_FOLDER_MARKER
+                                    ));
+                                    let index = buttons.len();
+                                    buttons.push((
+                                        "Ajouter ce dossier avec les droits choisis".to_string(),
+                                        aucteris_harness::protocol::PermissionChoice::Allow,
+                                    ));
+                                    Some(index)
+                                }
+                                FolderOffer::Unsupported => {
+                                    detail.push_str(
+                                        "\nCe runtime ne garantit pas la limitation aux dossiers choisis : l'autorisation reste ponctuelle.",
+                                    );
+                                    None
+                                }
+                                FolderOffer::NotApplicable => None,
+                            };
                             shell.waiting(Part::Approval {
-                                kicker: "Permission".to_string(),
+                                kicker: "Autorisation".to_string(),
                                 title,
                                 detail,
                                 request: Some(id),
@@ -426,6 +484,103 @@ impl Shell {
             }
         }));
         cx.notify();
+        true
+    }
+
+    /// Accept a turn while the bot is busy. The note goes to the chat that
+    /// accepted it; the turn itself starts later, untouched.
+    fn enqueue_turn(
+        &mut self,
+        chat_id: u32,
+        bot_id: u32,
+        prompt: String,
+        text: String,
+        attachments: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self
+            .workspace
+            .queue
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let owner = self
+            .run_chat
+            .and_then(|id| self.workspace.chats.iter().find(|chat| chat.id == id))
+            .map(|chat| chat.title.to_string())
+            .unwrap_or_else(|| "another chat".to_string());
+        let name = self
+            .workspace
+            .bot(bot_id)
+            .map(|bot| bot.name.to_string())
+            .unwrap_or_else(|| "this bot".to_string());
+        self.workspace.queue.push(QueuedRun {
+            id,
+            bot: bot_id,
+            chat: chat_id,
+            prompt,
+            text,
+            attachments,
+            paused: false,
+            created_at: model::timestamp_now().to_string(),
+        });
+        if let Some(chat) = self
+            .workspace
+            .chats
+            .iter_mut()
+            .find(|chat| chat.id == chat_id)
+        {
+            chat.messages.push(Message {
+                author: Author::System,
+                bot: None,
+                parts: vec![Part::Text(format!(
+                    "Queued for {name}: the run in “{owner}” is still active. This turn starts automatically when it finishes."
+                ))],
+                time: model::timestamp_now(),
+                streaming: false,
+                duration_ms: None,
+                started_at: None,
+                activity_expanded: false,
+                stopped: false,
+                steered: false,
+            });
+        }
+        self.workspace.replace_preview_for(chat_id);
+        cx.notify();
+    }
+
+    /// Pop the oldest non-paused turn and start it. Called when a run ends
+    /// naturally; a stopped run leaves the queue for an explicit resume.
+    pub(crate) fn start_next_queued(&mut self, cx: &mut Context<Self>) {
+        while self.run_chat.is_none() {
+            let Some(position) = self.workspace.queue.iter().position(|item| !item.paused) else {
+                return;
+            };
+            let item = self.workspace.queue.remove(position);
+            let mut parts = vec![Part::Text(item.text.clone())];
+            parts.extend(
+                item.attachments
+                    .iter()
+                    .cloned()
+                    .map(|path| Part::Attachment { path }),
+            );
+            if self.start_run(
+                item.chat,
+                item.bot,
+                item.prompt,
+                item.attachments,
+                parts,
+                false,
+                false,
+                None,
+                None,
+                cx,
+            ) {
+                return;
+            }
+        }
     }
 
     /// Attach a card (approval, question) to the reply being streamed.
@@ -591,6 +746,21 @@ impl Shell {
                 if let Some(bot) = bot_id.and_then(|id| self.workspace.bot_mut(id)) {
                     bot.context_limit = Some(limit);
                 }
+            }
+            Action::Compaction(status) => {
+                let label = match status.as_str() {
+                    "InProgress" => "Compacting context…",
+                    "Completed" => "Context compacted",
+                    "Failed" => "Context compaction failed",
+                    "Cancelled" => "Context compaction cancelled",
+                    _ => "Compacting context…",
+                };
+                self.status = Some(label.into());
+                if let Some(bot) = bot_id.and_then(|id| self.workspace.bot_mut(id)) {
+                    bot.activity = label.into();
+                }
+                cx.notify();
+                return;
             }
         }
         self.refresh_run_preview();
@@ -767,6 +937,7 @@ impl Shell {
         self.free_text_question = None;
         self.close_cards();
         self.status = None;
+        self.start_next_queued(cx);
         self.persist_workspace();
         cx.notify();
     }
@@ -805,6 +976,7 @@ impl Shell {
         self.free_text_question = None;
         self.close_cards();
         self.status = None;
+        self.start_next_queued(cx);
         self.persist_workspace();
         cx.notify();
     }
@@ -930,6 +1102,7 @@ mod setup_question_completion_tests {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             },
             Message {
                 author: Author::You,
@@ -941,6 +1114,7 @@ mod setup_question_completion_tests {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             },
         ];
 
@@ -964,6 +1138,7 @@ mod setup_question_completion_tests {
             started_at: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         };
 
         assert!(convert_setup_question_message(&mut message));
@@ -989,6 +1164,7 @@ mod setup_question_completion_tests {
             started_at: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         };
 
         assert!(convert_setup_question_message(&mut message));
@@ -1016,6 +1192,7 @@ mod setup_question_answer_state_tests {
             started_at: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         }
     }
 
@@ -1085,10 +1262,10 @@ fn permission_copy(kind: &PermissionKind, summary: &str) -> (String, String) {
     match kind {
         PermissionKind::Tool { name } => {
             let friendly = match name.to_ascii_lowercase().as_str() {
-                "read" | "read_file" | "readfile" => Some("Read a file"),
-                "write" | "write_file" | "edit" | "apply_patch" => Some("Update a file"),
-                "bash" | "exec" | "shell" => Some("Run a command"),
-                "web_search" | "websearch" | "search_web" => Some("Search the web"),
+                "read" | "read_file" | "readfile" => Some("Lire un fichier"),
+                "write" | "write_file" | "edit" | "apply_patch" => Some("Mettre à jour un fichier"),
+                "bash" | "exec" | "shell" => Some("Exécuter une commande"),
+                "web_search" | "websearch" | "search_web" => Some("Rechercher sur le web"),
                 _ => None,
             };
             let title = if !opaque(summary) && !summary.trim().is_empty() {
@@ -1096,56 +1273,101 @@ fn permission_copy(kind: &PermissionKind, summary: &str) -> (String, String) {
             } else if let Some(label) = friendly {
                 label.to_string()
             } else if !opaque(name) && !name.trim().is_empty() {
-                format!("Use {}", name.trim())
+                format!("Utiliser {}", name.trim())
             } else {
-                "Use a connected tool".to_string()
+                "Utiliser un outil connecté".to_string()
             };
             let detail = if !opaque(name) && !name.trim().is_empty() && friendly.is_none() {
-                format!("{} needs permission to continue.", name.trim())
+                format!("{} demande la permission de continuer.", name.trim())
             } else {
-                "A connected tool is requesting permission.".to_string()
+                "Un outil connecté demande la permission.".to_string()
             };
             (title, detail)
         }
         PermissionKind::Command { cmdline } => (
-            "Run a command".to_string(),
+            "Exécuter une commande".to_string(),
             if cmdline.trim().is_empty() {
-                "The agent wants to run a command.".to_string()
+                "L'agent souhaite exécuter une commande.".to_string()
             } else {
                 cmdline.clone()
             },
         ),
-        PermissionKind::FileWrite { path } => {
-            ("Update a file".to_string(), format!("Write target: {path}"))
-        }
+        PermissionKind::FileWrite { path } => (
+            "Mettre à jour un fichier".to_string(),
+            format!("Cible d'écriture : {path}"),
+        ),
     }
 }
 
-fn folder_to_grant(
-    workspace: &model::Workspace,
-    bot_id: u32,
-    kind: &PermissionKind,
-) -> Option<String> {
-    let bot = workspace.bot(bot_id)?;
-    if !engine::Engine::supports_scoped_folders(&bot.runtime)
-        || bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite
-    {
-        return None;
-    }
+/// What an approval card can offer beyond a one-shot allow.
+enum FolderOffer {
+    /// An explicit folder the card can persist, when the runtime can enforce it.
+    Grant(String),
+    /// The target lives outside the workspace but this runtime cannot confine
+    /// access to selected folders, so the card must not promise persistence.
+    Unsupported,
+    /// No extra folder is needed (target inside the private workspace).
+    NotApplicable,
+}
+
+fn folder_offer(workspace: &model::Workspace, bot_id: u32, kind: &PermissionKind) -> FolderOffer {
+    let Some(bot) = workspace.bot(bot_id) else {
+        return FolderOffer::NotApplicable;
+    };
     let PermissionKind::FileWrite { path } = kind else {
-        return None;
+        return FolderOffer::NotApplicable;
     };
     let target = std::path::Path::new(path);
-    let parent = target.parent()?.canonicalize().ok()?;
+    let Some(parent) = target
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+    else {
+        return FolderOffer::NotApplicable;
+    };
     let private = crate::infrastructure::storage::expand_home(&bot.folder)
         .canonicalize()
         .unwrap_or_else(|_| crate::infrastructure::storage::expand_home(&bot.folder));
     if parent.starts_with(private) {
-        return None;
+        return FolderOffer::NotApplicable;
+    }
+    if bot.sandbox != aucteris_harness::protocol::SandboxLevel::WorkspaceWrite {
+        return FolderOffer::NotApplicable;
+    }
+    if !engine::Engine::supports_scoped_folders(&bot.runtime) {
+        return FolderOffer::Unsupported;
     }
     let value = parent.to_string_lossy().to_string();
     if bot.allowed_folders.iter().any(|root| root == &value) {
-        return None;
+        return FolderOffer::NotApplicable;
     }
-    Some(value)
+    FolderOffer::Grant(value)
+}
+#[cfg(test)]
+mod permission_copy_tests {
+    use super::permission_copy;
+    use aucteris_harness::protocol::PermissionKind;
+
+    #[test]
+    fn file_write_card_shows_the_full_target_path() {
+        let (title, detail) = permission_copy(
+            &PermissionKind::FileWrite {
+                path: "/home/me/project/src/main.rs".to_string(),
+            },
+            "",
+        );
+        assert_eq!(title, "Mettre à jour un fichier");
+        assert!(detail.contains("/home/me/project/src/main.rs"));
+    }
+
+    #[test]
+    fn command_card_shows_the_exact_command() {
+        let (title, detail) = permission_copy(
+            &PermissionKind::Command {
+                cmdline: "rm -rf build".to_string(),
+            },
+            "",
+        );
+        assert_eq!(title, "Exécuter une commande");
+        assert_eq!(detail, "rm -rf build");
+    }
 }

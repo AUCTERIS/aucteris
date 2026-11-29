@@ -2,9 +2,9 @@
 
 use crate::domain::model::{
     AppearancePreference, Author, Bot, BotSetupStatus, Chat, FolderGrant, MascotShape, Message,
-    Mode, Part, Presence, Settings, Workspace,
+    Mode, Part, Presence, QueuedRun, Settings, Workspace,
 };
-use aucteris_harness::komet_proto::{PermissionChoice, SandboxLevel};
+use aucteris_harness::protocol::{PermissionChoice, SandboxLevel};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,9 @@ struct PersistedWorkspace {
     /// persisted: those load as `Settings::default()`.
     #[serde(default)]
     settings: PersistedSettings,
+    /// Turns accepted while a run was busy. Absent in older files.
+    #[serde(default)]
+    queue: Vec<QueuedRun>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +156,9 @@ struct PersistedMessage {
     #[serde(default)]
     activity_expanded: bool,
     stopped: bool,
+    /// Absent in files written before steering was marked.
+    #[serde(default)]
+    steered: bool,
 }
 
 /// Serializable mirror of [`Part`]. `Part::Tool::icon` is a `&'static str`
@@ -252,6 +258,43 @@ pub struct AppStorage {
     path: PathBuf,
 }
 
+/// Copy Aucteris state into the Octelis data directory on first launch.
+///
+/// The old directory is never moved or deleted: users can still recover from
+/// it, and two installs pointed at the same base do not fight over the file.
+/// Copying happens in a sibling staging directory and is renamed into place, so
+/// an interrupted migration is retried instead of leaving partial state.
+fn migrate_legacy_data_dir(base: &Path, target: &Path) {
+    let legacy = base.join("aucteris");
+    if target.exists() || !legacy.exists() {
+        return;
+    }
+    let staging = base.join(".octelis-migrating");
+    let _ = std::fs::remove_dir_all(&staging);
+    if copy_tree(&legacy, &staging).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return;
+    }
+    if std::fs::rename(&staging, target).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&source, &destination)?;
+        } else {
+            std::fs::copy(&source, &destination)?;
+        }
+    }
+    Ok(())
+}
+
 impl AppStorage {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -260,13 +303,15 @@ impl AppStorage {
     }
 
     pub fn data_dir() -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME")
+        let base = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aucteris")
+            .unwrap_or_else(|| PathBuf::from("."));
+        let target = base.join("octelis");
+        migrate_legacy_data_dir(&base, &target);
+        target
     }
 
     pub fn bot_workspace_path(data_dir: &Path, bot_id: u32) -> PathBuf {
@@ -307,6 +352,7 @@ impl PersistedWorkspace {
             tokens_used: workspace.tokens_used,
             tokens_cap: workspace.tokens_cap,
             settings: PersistedSettings::from(settings),
+            queue: workspace.queue.clone(),
         }
     }
 }
@@ -399,6 +445,7 @@ impl From<PersistedWorkspace> for Workspace {
             selected,
             tokens_used: value.tokens_used,
             tokens_cap: value.tokens_cap,
+            queue: value.queue,
         }
     }
 }
@@ -457,13 +504,25 @@ impl From<&Chat> for PersistedChat {
 
 impl From<PersistedChat> for Chat {
     fn from(chat: PersistedChat) -> Self {
+        let mut messages: Vec<Message> = chat.messages.into_iter().map(Message::from).collect();
+        // A run is never persisted as live: an empty trailing bot message is
+        // the placeholder left by a crash. Mark it instead of showing a
+        // forever-empty reply.
+        if let Some(last) = messages.last_mut()
+            && last.author == Author::Bot
+            && last.parts.is_empty()
+        {
+            last.parts
+                .push(Part::Text("Interrupted by restart.".to_string()));
+            last.stopped = true;
+        }
         Self {
             id: chat.id,
             pinned: chat.pinned,
             title: chat.title.into(),
             bot: chat.bot,
             members: chat.members,
-            messages: chat.messages.into_iter().map(Message::from).collect(),
+            messages,
             preview: chat.preview.into(),
             time: chat.time.into(),
             session_id: chat.session_id,
@@ -506,6 +565,7 @@ impl From<&Message> for PersistedMessage {
             duration_ms: message.duration_ms,
             activity_expanded: message.activity_expanded,
             stopped: message.stopped,
+            steered: message.steered,
         }
     }
 }
@@ -762,6 +822,7 @@ impl From<PersistedMessage> for Message {
             started_at: None,
             activity_expanded: message.activity_expanded,
             stopped: message.stopped,
+            steered: message.steered,
         }
     }
 }
@@ -846,6 +907,7 @@ mod tests {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             }],
             preview: "preview".into(),
             time: "now".into(),
@@ -853,6 +915,74 @@ mod tests {
         });
         workspace.selected = 0;
         workspace
+    }
+
+    #[test]
+    fn empty_trailing_bot_reply_is_marked_interrupted_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let workspace = workspace_with_parts(Vec::new());
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        let last = loaded.chats[0].messages.last().unwrap();
+        assert!(last.stopped);
+        assert_eq!(last.text(), "Interrupted by restart.");
+    }
+
+    #[test]
+    fn queued_turns_survive_a_restart_in_order_with_their_pause_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = workspace_with_parts(Vec::new());
+        workspace.queue = vec![
+            QueuedRun {
+                id: 1,
+                bot: 1,
+                chat: 1,
+                prompt: "first".into(),
+                text: "first".into(),
+                attachments: Vec::new(),
+                paused: false,
+                created_at: "now".into(),
+            },
+            QueuedRun {
+                id: 2,
+                bot: 1,
+                chat: 1,
+                prompt: "second".into(),
+                text: "second".into(),
+                attachments: vec!["/tmp/note.txt".into()],
+                paused: true,
+                created_at: "now".into(),
+            },
+        ];
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        assert_eq!(loaded.queue, workspace.queue);
+        assert_eq!(loaded.queue[0].id, 1);
+        assert!(loaded.queue[1].paused);
+    }
+
+    #[test]
+    fn steering_marker_survives_storage_and_old_files_default_to_false() {
+        let mut message = workspace_with_parts(vec![Part::Text("hi".into())])
+            .chats
+            .remove(0)
+            .messages
+            .remove(0);
+        message.steered = true;
+        let persisted = PersistedMessage::from(&message);
+        let back = Message::from(persisted);
+        assert!(back.steered);
+
+        let old = r#"{
+            "author": "you",
+            "text": "hi",
+            "time": "now",
+            "stopped": false
+        }"#;
+        let decoded: PersistedMessage = serde_json::from_str(old).unwrap();
+        assert!(!decoded.steered);
     }
 
     fn all_parts() -> Vec<Part> {
@@ -887,16 +1017,16 @@ mod tests {
                 undone: true,
             },
             Part::Approval {
-                kicker: "Permission".to_string(),
-                title: "Run command".to_string(),
+                kicker: "Autorisation".to_string(),
+                title: "Exécuter une commande".to_string(),
                 detail: "cargo publish".to_string(),
                 request: Some(42),
                 choices: vec![
-                    ("Allow once".to_string(), PermissionChoice::Allow),
-                    ("Deny".to_string(), PermissionChoice::Deny),
+                    ("Autoriser une fois".to_string(), PermissionChoice::Allow),
+                    ("Refuser".to_string(), PermissionChoice::Deny),
                 ],
                 grant_folder_choice: None,
-                resolved: Some("Allowed".to_string()),
+                resolved: Some("Autorisé".to_string()),
             },
             Part::Question {
                 request: 7,
@@ -1136,6 +1266,7 @@ mod tests {
                 started_at: None,
                 activity_expanded: false,
                 stopped: false,
+                steered: false,
             }],
             preview: "What tone should I use?".into(),
             time: "now".into(),
@@ -1213,9 +1344,57 @@ mod tests {
             duration_ms: None,
             activity_expanded: false,
             stopped: false,
+            steered: false,
         };
         let message = Message::from(message);
         assert!(message.parts.is_empty());
         assert_eq!(message.author, Author::You);
+    }
+
+    #[test]
+    fn octelis_migrates_aucteris_state_without_deleting_it() {
+        let base = std::env::temp_dir().join(format!("octelis-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("aucteris");
+        std::fs::create_dir_all(legacy.join("bot-workspaces/1")).unwrap();
+        std::fs::write(legacy.join("desktop-state.json"), "{\"bots\":[]}").unwrap();
+        std::fs::write(legacy.join("bot-workspaces/1/notes.md"), "notes").unwrap();
+        let target = base.join("octelis");
+
+        migrate_legacy_data_dir(&base, &target);
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("desktop-state.json")).unwrap(),
+            "{\"bots\":[]}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("bot-workspaces/1/notes.md")).unwrap(),
+            "notes"
+        );
+        assert!(
+            legacy.join("desktop-state.json").exists(),
+            "legacy Aucteris data must remain readable"
+        );
+
+        // A second launch never overwrites state Octelis already owns.
+        std::fs::write(target.join("desktop-state.json"), "{}").unwrap();
+        migrate_legacy_data_dir(&base, &target);
+        assert_eq!(
+            std::fs::read_to_string(target.join("desktop-state.json")).unwrap(),
+            "{}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_is_a_noop_without_legacy_data() {
+        let base = std::env::temp_dir().join(format!("octelis-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("octelis");
+        migrate_legacy_data_dir(&base, &target);
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, prelude
 use crate::domain::model::Part;
 use crate::presentation::theme::{Theme, metrics, text as typo};
 use crate::presentation::ui::shell::Shell;
-use aucteris_harness::komet_proto::PermissionChoice;
+use aucteris_harness::protocol::PermissionChoice;
 
 impl Shell {
     /// Answer a permission card: the clicked button says what it means.
@@ -47,7 +47,7 @@ impl Shell {
             return;
         };
         let accepted = self.engine.answer_permission(request, choice.clone());
-        if accepted && grant_folder && choice != PermissionChoice::Deny {
+        if accepted && grant_folder {
             let bot_id = self
                 .workspace
                 .chats
@@ -62,17 +62,22 @@ impl Shell {
                 .and_then(|part| match part {
                     Part::Approval { detail, .. } => detail
                         .lines()
-                        .find_map(|line| line.strip_prefix("Approve this folder for future runs: "))
+                        .find_map(|line| {
+                            line.strip_prefix(crate::domain::model::GRANT_FOLDER_MARKER)
+                        })
                         .map(str::to_string),
                     _ => None,
                 });
             if let (Some(bot_id), Some(folder)) = (bot_id, folder)
+                && let Some(grant) = crate::domain::model::grant_from_choice(&choice, &folder)
                 && let Some(bot) = self.workspace.bot_mut(bot_id)
-                && !bot.folder_grants.iter().any(|grant| grant.path == folder)
+                && !bot
+                    .folder_grants
+                    .iter()
+                    .any(|existing| existing.path == grant.path)
             {
-                bot.allowed_folders.push(folder.clone());
-                bot.folder_grants
-                    .push(crate::domain::model::FolderGrant::read_only(folder));
+                bot.allowed_folders.push(folder);
+                bot.folder_grants.push(grant);
             }
         }
         self.resume_after_answer();

@@ -570,7 +570,11 @@ impl Shell {
                 index,
                 self.workspace.selected == index,
                 bot,
-                self.workspace.chats[index].time.to_string(),
+                if self.run_chat == Some(self.workspace.chats[index].id) {
+                    "Running".to_string()
+                } else {
+                    self.workspace.chats[index].time.to_string()
+                },
                 mascot,
                 tab_order,
             ));
@@ -602,7 +606,11 @@ impl Shell {
                 },
                 mark,
                 None,
-                chat.time.to_string(),
+                if self.run_chat == Some(chat.id) {
+                    "Running".to_string()
+                } else {
+                    chat.time.to_string()
+                },
                 tab_order,
             ));
             tab_order += 1;
@@ -735,7 +743,11 @@ impl Shell {
                 index,
                 selected,
                 bot,
-                self.workspace.chats[index].time.to_string(),
+                if self.run_chat == Some(self.workspace.chats[index].id) {
+                    "Running".to_string()
+                } else {
+                    self.workspace.chats[index].time.to_string()
+                },
                 mascot,
                 tab_order,
             ));

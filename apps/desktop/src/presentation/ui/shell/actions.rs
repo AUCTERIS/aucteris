@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::model::{self, AppearancePreference, Author, Bot, Chat, Part, Presence};
 use crate::presentation::theme::Theme;
 use crate::presentation::ui::dialog::BotFormSubmission;
-use aucteris_harness::komet_proto::SandboxLevel;
+use aucteris_harness::protocol::SandboxLevel;
 
 use super::Shell;
 use super::run::{setup_question_awaits_answer, setup_question_has_answer};
@@ -273,7 +273,7 @@ impl Shell {
         let Some(bot) = self.workspace.bot(bot_id) else {
             return;
         };
-        if bot.sandbox != aucteris_harness::komet_proto::SandboxLevel::WorkspaceWrite {
+        if bot.sandbox != aucteris_harness::protocol::SandboxLevel::WorkspaceWrite {
             return;
         }
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -475,7 +475,6 @@ impl Shell {
             &crate::infrastructure::storage::AppStorage::data_dir(),
             id,
         );
-        let default_instructions = model::default_bot_instructions(&form.role);
         let welcome_text = format!(
             "Hi, I'm {}. I'm ready to help as your {}. Would you like to continue setting me up now?",
             form.name, form.role
@@ -497,7 +496,7 @@ impl Shell {
             personality: form.personality.into(),
             response_style: form.response_style.into(),
             working_method: form.working_method.into(),
-            instructions: default_instructions.into(),
+            instructions: form.instructions.into(),
             tokens: 0,
             context_limit: None,
             sandbox: SandboxLevel::WorkspaceWrite,
@@ -526,6 +525,7 @@ impl Shell {
                     model::Part::SetupChoice { resolved: None },
                 ],
                 time: model::timestamp_now(),
+                steered: false,
                 streaming: false,
                 duration_ms: None,
                 started_at: None,

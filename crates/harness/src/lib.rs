@@ -1,19 +1,26 @@
-//! Aucteris harness layer — the single runtime/session path for chats and
-//! missions (ADR-0001).
+//! Aucteris harness layer — local protocol contracts plus the existing
+//! runtime/session implementations while drivers are migrated in later tasks.
 //!
-//! - [`session`]: persistent agent sessions (komet drivers + CLI fallback)
-//!   with approvals, questions, steering and interruption.
-//! - [`cli_backend`]: `Harness` implementation over a core `RuntimeAdapter`
-//!   for runtimes without a komet driver (gemini, mock).
-//! - [`mission`]: `RuntimeAdapter` implementation over a komet `Harness`,
-//!   so missions can consume the same session layer.
-//!
-//! komet types are re-exported so consumers never depend on komet crates
-//! directly.
+//! Desktop consumers use [`protocol`] and must not depend on a Komet crate.
+//! The session and mission internals temporarily retain the source runtime
+//! crates until their dedicated port tasks are complete.
 
-pub use komet_harness;
-pub use komet_proto;
+pub mod backend;
+pub mod protocol;
+
+pub use aucteris_runtime;
+pub use backend::{
+    Backend, BackendEvent, EventStream, Model, RunControls, SteerMessage, ToolDiff,
+    UserInputAnswer, UserInputQuestion,
+};
+pub use protocol::{
+    AdapterError, DoneStatus, PermissionChoice, PermissionDecision, PermissionKind,
+    PermissionRequest, RunPhase, RuntimeCapabilities, RuntimeEvent, SandboxLevel, SandboxOptions,
+    Scope, SessionIdentity, SessionRequest, ToolCall, ToolEvent, WorktreeSpec,
+};
 
 pub mod cli_backend;
 pub mod mission;
+#[doc(hidden)]
+pub mod runtime_bridge;
 pub mod session;
