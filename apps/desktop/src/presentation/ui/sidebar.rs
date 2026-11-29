@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::domain::model::{Bot, Chat, Presence};
 use crate::presentation::theme::{Theme, metrics, text as typo};
+use crate::presentation::ui::dialog::SettingsPage;
 use crate::presentation::ui::shell::{ContextTarget, Shell};
 use crate::presentation::ui::widgets;
 
@@ -1136,9 +1137,32 @@ impl Shell {
             .px(px(metrics::SPACE_2))
             .py(px(metrics::SPACE_2))
             .flex()
-            .items_center()
-            .justify_start()
-            .gap(px(metrics::SPACE_1))
+            .flex_col()
+            .gap(px(metrics::PX_2))
+            .child(
+                div()
+                    .id("sidebar-plugins")
+                    .h(px(metrics::CONTROL_LG))
+                    .w_full()
+                    .px(px(metrics::SPACE_2))
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .gap(px(metrics::SPACE_2))
+                    .rounded(px(metrics::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.raised_hover))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_settings_page(SettingsPage::Plugins, window, cx)
+                    }))
+                    .child(widgets::icon("globe", 16.0, theme.ink_secondary))
+                    .child(
+                        div()
+                            .text_size(px(typo::META))
+                            .text_color(theme.ink_secondary)
+                            .child("Plugins"),
+                    ),
+            )
             .child(
                 div()
                     .id("sidebar-settings")
