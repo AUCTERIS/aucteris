@@ -264,6 +264,7 @@ impl TeamForm {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
+    Plugins,
     General,
     Appearance,
     Providers,
@@ -273,7 +274,8 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub(super) const ALL: [SettingsPage; 6] = [
+    pub(super) const ALL: [SettingsPage; 7] = [
+        SettingsPage::Plugins,
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Providers,
@@ -284,6 +286,7 @@ impl SettingsPage {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Plugins => "Plugins",
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Providers => "Providers",
@@ -292,6 +295,14 @@ impl SettingsPage {
             Self::About => "About",
         }
     }
+}
+
+/// Which plugin family the Plugins page lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PluginsFilter {
+    #[default]
+    Skills,
+    Connectors,
 }
 
 /// One pickable entry in the provider dropdown: a CLI default or one of the

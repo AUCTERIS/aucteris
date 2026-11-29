@@ -18,7 +18,7 @@ use crate::application::engine;
 use crate::domain::model::{self, AppearancePreference, Settings, Workspace};
 use crate::infrastructure::storage::AppStorage;
 use crate::presentation::theme::{Appearance, Theme, metrics, text as typo};
-use crate::presentation::ui::dialog::{Dialog, ProviderPicker};
+use crate::presentation::ui::dialog::{Dialog, PluginsFilter, ProviderPicker};
 use aucteris_harness::protocol::{PermissionChoice, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -138,6 +138,10 @@ pub struct Shell {
     pub(crate) create_menu_open: bool,
     pub(crate) context_menu: Option<(ContextTarget, Point<Pixels>)>,
     pub(crate) provider_expanded: HashSet<String>,
+    /// Skills installed on this machine, scanned once at startup.
+    pub(crate) skills: Vec<crate::infrastructure::skills::Skill>,
+    /// Which family the Plugins settings page lists.
+    pub(crate) plugins_filter: PluginsFilter,
     /// Expanded long code blocks in the transcript, keyed by stable view id.
     pub(crate) expanded_code_blocks: HashSet<usize>,
     /// Files selected for the draft in each conversation.
@@ -268,6 +272,8 @@ impl Shell {
             create_menu_open: false,
             context_menu: None,
             provider_expanded: HashSet::new(),
+            skills: crate::infrastructure::skills::discover(),
+            plugins_filter: PluginsFilter::default(),
             expanded_code_blocks: HashSet::new(),
             draft_attachments: HashMap::new(),
             run_task: None,
