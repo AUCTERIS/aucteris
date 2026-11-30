@@ -5,6 +5,7 @@
 //! window snapshots ride `ContextWindow` / `ContextUsageStats` and the live `Session` row.
 
 pub mod agent;
+pub mod composio;
 pub mod entities;
 pub mod environment;
 pub mod mcp;
@@ -13,6 +14,7 @@ pub mod view;
 pub mod workspace;
 
 pub use agent::*;
+pub use composio::*;
 pub use entities::*;
 pub use environment::{
     EnvError, Environment, Namespace, PAIR_SCHEME, PAIR_VERSION, PairPayload, decode_pair_link,

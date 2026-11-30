@@ -349,6 +349,15 @@ impl SandboxOptions {
     }
 
     pub fn set_claude_additional_directories(&mut self, directories: Vec<String>) {
+        self.set_claude_field("additionalDirectories", directories);
+    }
+
+    /// Deny runtime tools during a read-only setup interview.
+    pub fn set_claude_disallowed_tools(&mut self, tools: Vec<String>) {
+        self.set_claude_field("disallowedTools", tools);
+    }
+
+    fn set_claude_field(&mut self, key: &str, value: impl serde::Serialize) {
         if !self
             .0
             .get("claude")
@@ -356,7 +365,7 @@ impl SandboxOptions {
         {
             self.0["claude"] = serde_json::json!({});
         }
-        self.0["claude"]["additionalDirectories"] = serde_json::json!(directories);
+        self.0["claude"][key] = serde_json::to_value(value).expect("sandbox field serializes");
     }
 
     pub fn into_runtime(self) -> Result<aucteris_runtime_proto::SandboxOptions, serde_json::Error> {
@@ -467,6 +476,18 @@ mod tests {
         assert_eq!(
             decoded.claude.unwrap().additional_directories,
             ["/workspace/shared"]
+        );
+    }
+
+    #[test]
+    fn setup_interview_disallowed_tools_reach_the_runtime_driver() {
+        let mut options = SandboxOptions::from_level(SandboxLevel::ReadOnly);
+        options.set_claude_disallowed_tools(vec!["Bash(*)".into(), "Write(*)".into()]);
+        let decoded: aucteris_runtime_proto::SandboxOptions =
+            serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap();
+        assert_eq!(
+            decoded.claude.unwrap().disallowed_tools,
+            ["Bash(*)", "Write(*)"]
         );
     }
 

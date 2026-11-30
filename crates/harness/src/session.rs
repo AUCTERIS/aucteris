@@ -473,7 +473,13 @@ fn tool_display(call: &ToolCall) -> (String, Option<String>) {
             ("__internal_setup".to_string(), None)
         }
         ToolCall::Exec { .. } => ("Running a command".to_string(), None),
-        ToolCall::ReadFile { path } => ("Reading a file".to_string(), file_name(path)),
+        ToolCall::ReadFile { path } => {
+            if let Some(name) = skill_name(path) {
+                (format!("Using skill: {name}"), None)
+            } else {
+                ("Reading a file".to_string(), file_name(path))
+            }
+        }
         ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
             ("Updating a file".to_string(), file_name(path))
         }
@@ -492,6 +498,20 @@ fn tool_display(call: &ToolCall) -> (String, Option<String>) {
         ToolCall::Mcp { tool, .. } => (connected_tool_label(tool), None),
         ToolCall::Unknown { .. } => ("Using a connected tool".to_string(), None),
     }
+}
+
+fn skill_name(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let mut segments = normalized.split('/');
+    while let Some(segment) = segments.next() {
+        if segment.eq_ignore_ascii_case("skills") {
+            return segments
+                .find(|name| !name.is_empty())
+                .filter(|name| !name.eq_ignore_ascii_case("SKILL.md"))
+                .map(str::to_string);
+        }
+    }
+    None
 }
 
 fn file_name(path: &str) -> Option<String> {
@@ -603,6 +623,22 @@ mod tests {
             secret: false,
             default: None,
         }
+    }
+
+    #[test]
+    fn skill_files_keep_a_safe_human_readable_name() {
+        assert_eq!(
+            tool_display(&ToolCall::ReadFile {
+                path: "/home/user/.agents/skills/research/SKILL.md".to_string(),
+            }),
+            ("Using skill: research".to_string(), None)
+        );
+        assert_eq!(
+            tool_display(&ToolCall::ReadFile {
+                path: "/tmp/notes.md".to_string(),
+            }),
+            ("Reading a file".to_string(), Some("notes.md".to_string()))
+        );
     }
 
     #[test]

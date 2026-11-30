@@ -3,6 +3,7 @@
 | Document | Content |
 |---|---|
 | [VERTICAL-SLICE-01.md](VERTICAL-SLICE-01.md) | The implemented mission slice: schema, execution flow, statuses, evidence, persistence |
+| [aucteris-owned-capabilities.md](aucteris-owned-capabilities.md) | Aucteris-owned bot profiles, plugin capabilities, runtime adapters and isolation boundary |
 | [../adr/](../adr/) | Architecture Decision Records (0001 runtime layer, 0003 sandbox/isolation) |
 
 The full numbered architecture set (00–13) lives in the companion repository

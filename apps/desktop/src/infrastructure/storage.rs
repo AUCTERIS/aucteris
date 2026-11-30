@@ -1,8 +1,8 @@
 //! Local UI persistence for bot profiles and plain chat history.
 
 use crate::domain::model::{
-    AppearancePreference, Author, Bot, Chat, FolderGrant, MascotShape, Message, Mode, Part,
-    Presence, QueuedRun, Settings, Workspace,
+    AppearancePreference, Author, Bot, BotSetupStatus, Chat, FolderGrant, MascotShape, Message,
+    Mode, Part, Presence, QueuedRun, Settings, Workspace,
 };
 use aucteris_harness::protocol::{PermissionChoice, SandboxLevel};
 use serde::{Deserialize, Serialize};
@@ -83,12 +83,24 @@ struct PersistedBot {
     role: String,
     color: usize,
     mascot: String,
+    #[serde(default)]
+    setup_status: PersistedBotSetupStatus,
     runtime: String,
     folder: String,
     #[serde(default)]
     allowed_folders: Vec<String>,
     #[serde(default)]
     folder_grants: Vec<FolderGrant>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    composio_connectors: Vec<String>,
+    #[serde(default)]
+    personality: String,
+    #[serde(default)]
+    response_style: String,
+    #[serde(default)]
+    working_method: String,
     instructions: String,
     tokens: u64,
     /// Absent in files written before context limits were tracked.
@@ -102,6 +114,17 @@ struct PersistedBot {
 
 fn full_access() -> SandboxLevel {
     SandboxLevel::DangerFullAccess
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedBotSetupStatus {
+    WelcomePending,
+    InterviewInProgress,
+    #[default]
+    Complete,
+    Deferred,
+    Retryable,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -188,6 +211,19 @@ enum PersistedPart {
     Note {
         text: String,
         undone: bool,
+    },
+    SetupChoice {
+        #[serde(default)]
+        resolved: Option<String>,
+    },
+    SetupApproval {
+        #[serde(default)]
+        resolved: Option<String>,
+    },
+    SetupQuestion {
+        question: String,
+        #[serde(default)]
+        answer: Option<String>,
     },
     Approval {
         kicker: String,
@@ -373,6 +409,13 @@ impl From<PersistedWorkspace> for Workspace {
                 role: bot.role.into(),
                 color: bot.color,
                 mascot: mascot(&bot.mascot),
+                setup_status: match bot.setup_status {
+                    PersistedBotSetupStatus::WelcomePending => BotSetupStatus::WelcomePending,
+                    PersistedBotSetupStatus::InterviewInProgress => BotSetupStatus::Retryable,
+                    PersistedBotSetupStatus::Complete => BotSetupStatus::Complete,
+                    PersistedBotSetupStatus::Deferred => BotSetupStatus::Deferred,
+                    PersistedBotSetupStatus::Retryable => BotSetupStatus::Retryable,
+                },
                 runtime: bot.runtime.into(),
                 presence: Presence::Resting,
                 activity: "Ready".into(),
@@ -389,6 +432,11 @@ impl From<PersistedWorkspace> for Workspace {
                     bot.folder_grants
                 },
                 allowed_folders: bot.allowed_folders,
+                skills: bot.skills,
+                composio_connectors: bot.composio_connectors,
+                personality: bot.personality.into(),
+                response_style: bot.response_style.into(),
+                working_method: bot.working_method.into(),
                 instructions: bot.instructions.into(),
                 tokens: bot.tokens,
                 context_limit: bot.context_limit,
@@ -417,6 +465,13 @@ impl From<&Bot> for PersistedBot {
             role: bot.role.to_string(),
             color: bot.color,
             mascot: bot.mascot.id_str().to_string(),
+            setup_status: match bot.setup_status {
+                BotSetupStatus::WelcomePending => PersistedBotSetupStatus::WelcomePending,
+                BotSetupStatus::InterviewInProgress => PersistedBotSetupStatus::InterviewInProgress,
+                BotSetupStatus::Complete => PersistedBotSetupStatus::Complete,
+                BotSetupStatus::Deferred => PersistedBotSetupStatus::Deferred,
+                BotSetupStatus::Retryable => PersistedBotSetupStatus::Retryable,
+            },
             runtime: bot.runtime.to_string(),
             folder: bot.folder.to_string(),
             allowed_folders: bot
@@ -426,6 +481,11 @@ impl From<&Bot> for PersistedBot {
                 .map(|grant| grant.path.clone())
                 .collect(),
             folder_grants: bot.folder_grants.clone(),
+            skills: bot.skills.clone(),
+            composio_connectors: bot.composio_connectors.clone(),
+            personality: bot.personality.to_string(),
+            response_style: bot.response_style.to_string(),
+            working_method: bot.working_method.to_string(),
             instructions: bot.instructions.to_string(),
             tokens: bot.tokens,
             context_limit: bot.context_limit,
@@ -499,7 +559,12 @@ impl From<&Message> for PersistedMessage {
                     Part::Files { path, .. } => path.as_str(),
                     Part::Note { text, .. } => text.as_str(),
                     Part::Approval { title, .. } => title.as_str(),
-                    Part::Question { question, .. } => question.as_str(),
+                    Part::SetupChoice { resolved } | Part::SetupApproval { resolved } => {
+                        resolved.as_deref().unwrap_or("")
+                    }
+                    Part::SetupQuestion { question, .. } | Part::Question { question, .. } => {
+                        question.as_str()
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -517,6 +582,16 @@ impl From<&Part> for PersistedPart {
     fn from(part: &Part) -> Self {
         match part {
             Part::Text(text) => Self::Text { text: text.clone() },
+            Part::SetupChoice { resolved } => Self::SetupChoice {
+                resolved: resolved.clone(),
+            },
+            Part::SetupApproval { resolved } => Self::SetupApproval {
+                resolved: resolved.clone(),
+            },
+            Part::SetupQuestion { question, answer } => Self::SetupQuestion {
+                question: question.clone(),
+                answer: answer.clone(),
+            },
             Part::Attachment { path } => Self::Attachment { path: path.clone() },
             Part::Thought { text, collapsed } => Self::Thought {
                 text: text.clone(),
@@ -619,6 +694,11 @@ impl From<PersistedPart> for Part {
     fn from(part: PersistedPart) -> Self {
         match part {
             PersistedPart::Text { text } => Self::Text(text),
+            PersistedPart::SetupChoice { resolved } => Self::SetupChoice { resolved },
+            PersistedPart::SetupApproval { resolved } => Self::SetupApproval { resolved },
+            PersistedPart::SetupQuestion { question, answer } => {
+                Self::SetupQuestion { question, answer }
+            }
             PersistedPart::Attachment { path } => Self::Attachment { path },
             PersistedPart::Thought { text, collapsed } => Self::Thought { text, collapsed },
             PersistedPart::Tool {
@@ -804,12 +884,18 @@ mod tests {
             role: "Research".into(),
             color: 0,
             mascot: MascotShape::Circle,
+            setup_status: BotSetupStatus::Complete,
             runtime: "codex".into(),
             presence: Presence::Resting,
             activity: "Ready".into(),
             folder: "/tmp".into(),
             allowed_folders: Vec::new(),
             folder_grants: Vec::new(),
+            skills: Vec::new(),
+            composio_connectors: Vec::new(),
+            personality: String::new().into(),
+            response_style: String::new().into(),
+            working_method: String::new().into(),
             instructions: String::new().into(),
             tokens: 0,
             context_limit: None,
@@ -839,6 +925,35 @@ mod tests {
         });
         workspace.selected = 0;
         workspace
+    }
+
+    #[test]
+    fn composio_toolkit_permissions_round_trip_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = workspace_with_parts(Vec::new());
+        workspace.bots[0].composio_connectors = vec!["gmail".into(), "google_calendar".into()];
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        assert_eq!(
+            loaded.bots[0].composio_connectors,
+            ["gmail", "google_calendar"]
+        );
+        let persisted = std::fs::read_to_string(storage.path).unwrap();
+        assert!(persisted.contains("google_calendar"));
+        assert!(!persisted.to_ascii_lowercase().contains("api_key"));
+        assert!(!persisted.contains("platform-secret"));
+    }
+
+    #[test]
+    fn legacy_bot_json_without_composio_assignment_defaults_to_empty() {
+        let raw = serde_json::json!({
+            "id": 1, "name": "Scout", "role": "Research", "color": 0,
+            "mascot": "circle", "runtime": "codex", "folder": "/tmp",
+            "instructions": "", "tokens": 0
+        });
+        let bot: PersistedBot = serde_json::from_value(raw).unwrap();
+        assert!(bot.composio_connectors.is_empty());
     }
 
     #[test]
@@ -971,14 +1086,64 @@ mod tests {
     fn rich_parts_survive_save_and_load() {
         let dir = tempfile::tempdir().unwrap();
         let storage = AppStorage::new(dir.path());
-        let workspace = workspace_with_parts(all_parts());
+        let mut workspace = workspace_with_parts(all_parts());
+        let bot = workspace.bot_mut(1).unwrap();
+        bot.skills = vec!["web-research".into(), "summarize".into()];
+        bot.personality = "Curious and rigorous".into();
+        bot.response_style = "Concise and structured".into();
+        bot.working_method = "Verify sources".into();
         let expected = format!("{:?}", workspace.chats[0].messages[0].parts);
 
         storage.save(&workspace, &Settings::default()).unwrap();
         let (loaded, _) = storage.load();
 
+        assert_eq!(loaded.bots[0].personality.as_ref(), "Curious and rigorous");
+        assert_eq!(
+            loaded.bots[0].response_style.as_ref(),
+            "Concise and structured"
+        );
+        assert_eq!(loaded.bots[0].working_method.as_ref(), "Verify sources");
+        assert_eq!(loaded.bots[0].skills, ["web-research", "summarize"]);
         assert_eq!(format!("{:?}", loaded.chats[0].messages[0].parts), expected);
         assert_eq!(loaded.chats[0].session_id.as_deref(), Some("sess-1"));
+    }
+
+    #[test]
+    fn legacy_bot_defaults_to_completed_setup_without_prompting_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        std::fs::write(
+            storage.path.clone(),
+            r#"{"bots":[{"id":1,"name":"Old","role":"Research","color":0,"mascot":"circle","runtime":"codex","folder":"/tmp/private","instructions":"","tokens":0}],"chats":[],"tokens_used":0,"tokens_cap":100}"#,
+        ).unwrap();
+
+        let (workspace, _) = storage.load();
+
+        assert_eq!(
+            workspace.bots[0].setup_status,
+            crate::domain::model::BotSetupStatus::Complete
+        );
+        assert!(workspace.bots[0].skills.is_empty());
+    }
+
+    #[test]
+    fn onboarding_state_and_choice_survive_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = workspace_with_parts(vec![Part::SetupChoice { resolved: None }]);
+        workspace.bots[0].setup_status = crate::domain::model::BotSetupStatus::WelcomePending;
+
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+
+        assert_eq!(
+            loaded.bots[0].setup_status,
+            crate::domain::model::BotSetupStatus::WelcomePending
+        );
+        assert!(matches!(
+            loaded.chats[0].messages[0].parts[0],
+            Part::SetupChoice { resolved: None }
+        ));
     }
 
     #[test]
@@ -1117,6 +1282,61 @@ mod tests {
     fn unknown_tool_icon_falls_back_to_bot() {
         assert_eq!(icon_id("terminal"), "terminal");
         assert_eq!(icon_id("made-up"), "bot");
+    }
+
+    #[test]
+    fn setup_question_persistence_round_trips_question_and_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = Workspace::empty();
+        workspace.chats.push(Chat {
+            id: 1,
+            pinned: false,
+            title: "Setup".into(),
+            bot: Some(1),
+            members: vec![1],
+            messages: vec![Message {
+                author: Author::Bot,
+                bot: Some(1),
+                parts: vec![Part::SetupQuestion {
+                    question: "What tone should I use?".into(),
+                    answer: Some("Warm and concise".into()),
+                }],
+                time: "now".into(),
+                streaming: false,
+                duration_ms: None,
+                started_at: None,
+                activity_expanded: false,
+                stopped: false,
+                steered: false,
+            }],
+            preview: "What tone should I use?".into(),
+            time: "now".into(),
+            session_id: None,
+        });
+
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        assert!(matches!(
+            &loaded.chats[0].messages[0].parts[0],
+            Part::SetupQuestion { question, answer: Some(answer) }
+                if question == "What tone should I use?" && answer == "Warm and concise"
+        ));
+    }
+
+    #[test]
+    fn setup_question_persistence_preserves_legacy_messages_without_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        std::fs::write(
+            storage.path.clone(),
+            r#"{"bots": [], "chats": [{"id": 1, "title": "Old", "bot": null, "members": [], "messages": [{"author": "bot", "bot": null, "text": "legacy line", "time": "yesterday", "stopped": false}], "preview": "legacy line", "time": "yesterday"}], "tokens_used": 0, "tokens_cap": 100}"#,
+        ).unwrap();
+        let (workspace, _) = storage.load();
+        assert!(matches!(
+            &workspace.chats[0].messages[0].parts[0],
+            Part::Text(text) if text == "legacy line"
+        ));
     }
 
     #[test]

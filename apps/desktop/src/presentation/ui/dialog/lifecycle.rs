@@ -11,8 +11,8 @@ use super::{BotForm, Dialog, Field, SettingsPage, TeamForm, choice_matches, prov
 impl Shell {
     // ---- opening ---------------------------------------------------------
 
-    fn form_focuses(cx: &mut Context<Self>) -> [FocusHandle; 3] {
-        [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
+    fn form_focuses(cx: &mut Context<Self>) -> [FocusHandle; 7] {
+        std::array::from_fn(|_| cx.focus_handle())
     }
 
     pub(crate) fn open_new_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -58,6 +58,7 @@ impl Shell {
             return;
         };
         let focus = Self::form_focuses(cx);
+        self.refresh_composio(cx);
         self.dialog = Some(Dialog::Bot(Box::new(BotForm::from_bot(&bot, focus))));
         self.caret_visible = true;
         self.create_menu_open = false;
@@ -77,6 +78,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.dialog = Some(Dialog::Settings(page));
+        if page == SettingsPage::Composio {
+            self.refresh_composio(cx);
+        }
         self.caret_visible = true;
         self.create_menu_open = false;
         self.panel_picker.open = false;
@@ -151,8 +155,68 @@ impl Shell {
     ) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if matches!(key, "enter" | "space")
+            && let Some(Dialog::Bot(form)) = self.dialog.as_mut()
+            && form.advanced_focus.is_focused(window)
+        {
+            form.advanced_open = !form.advanced_open;
+            if !form.advanced_open
+                && matches!(
+                    form.active,
+                    Field::Personality | Field::ResponseStyle | Field::WorkingMethod
+                )
+            {
+                form.active = Field::Instructions;
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         // Typing keeps the caret lit; the blink loop owns it from here.
         self.caret_visible = true;
+        if matches!(self.dialog, Some(Dialog::Settings(SettingsPage::Composio))) {
+            if (modifiers.control || modifiers.platform) && key == "v" {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    self.composio_key_input
+                        .push_str(&text.replace(['\r', '\n'], ""));
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                }
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.close_dialog(window, cx);
+                    return;
+                }
+                "backspace" => {
+                    self.composio_key_input.pop();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.save_composio_key(cx);
+                    return;
+                }
+                "tab" => return,
+                _ if !modifiers.control && !modifiers.platform => {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .or_else(|| (key == "space").then(|| " ".to_string()));
+                    if let Some(typed) = typed.filter(|text| !text.is_empty()) {
+                        self.composio_key_input.push_str(&typed);
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if key == "escape" {
             if let Some(Dialog::Bot(form)) = self.dialog.as_mut()
@@ -194,7 +258,17 @@ impl Shell {
                 window.focus_next(cx);
             }
             if let Some(Dialog::Bot(form)) = self.dialog.as_mut() {
-                for field in [Field::Name, Field::Role, Field::Instructions] {
+                if form.advanced_focus.is_focused(window) {
+                    form.active = Field::Instructions;
+                }
+                for field in [
+                    Field::Name,
+                    Field::Role,
+                    Field::Personality,
+                    Field::ResponseStyle,
+                    Field::WorkingMethod,
+                    Field::Instructions,
+                ] {
                     if form.focus[field.index()].is_focused(window) {
                         form.active = field;
                         break;
@@ -251,7 +325,9 @@ impl Shell {
             match key {
                 "tab" => {
                     form.provider.open = false;
-                    form.active = form.active.next(modifiers.shift);
+                    form.active = form
+                        .active
+                        .next_visible(modifiers.shift, form.advanced_open);
                     refocus = Some(form.active);
                 }
                 "backspace" => {
@@ -305,11 +381,13 @@ impl Shell {
         if let Some(Dialog::Bot(form)) = self.dialog.as_mut() {
             match key {
                 "tab" => {
-                    form.active = form.active.next(modifiers.shift);
+                    form.active = form
+                        .active
+                        .next_visible(modifiers.shift, form.advanced_open);
                     refocus = Some(form.active);
                 }
                 "enter" => {
-                    if modifiers.shift && form.active == Field::Instructions {
+                    if modifiers.shift && form.active != Field::Name && form.active != Field::Role {
                         form.text_mut(form.active).push('\n');
                     } else {
                         submit = form.can_submit();
@@ -360,22 +438,55 @@ impl Shell {
         }
 
         let name = form.name.trim().to_string();
-        let role = if form.role.trim().is_empty() {
-            "General".to_string()
+        let role = form.role.trim().to_string();
+        let personality = if form.target.is_some() {
+            form.personality.trim().to_string()
         } else {
-            form.role.trim().to_string()
+            String::new()
         };
-        let instructions = if form.instructions.trim().is_empty() {
-            "Read files as needed. Ask before writing outside the private workspace or approved folders.".to_string()
+        let response_style = if form.target.is_some() {
+            form.response_style.trim().to_string()
         } else {
+            String::new()
+        };
+        let working_method = if form.target.is_some() {
+            form.working_method.trim().to_string()
+        } else {
+            String::new()
+        };
+        let instructions = if form.target.is_some() {
             form.instructions.trim().to_string()
+        } else {
+            crate::domain::model::default_bot_instructions(&role)
         };
         self.dispatch(
             crate::presentation::ui::action::UiAction::SaveBot(super::BotFormSubmission {
                 target: form.target,
                 name,
                 role,
+                personality,
+                response_style,
+                working_method,
                 instructions,
+                skills: form
+                    .skills
+                    .into_iter()
+                    .filter(|name| {
+                        self.skills
+                            .iter()
+                            .any(|skill| skill.installed_path.is_some() && skill.name == *name)
+                    })
+                    .collect(),
+                composio_connectors: form
+                    .composio_connectors
+                    .into_iter()
+                    .filter(|slug| {
+                        self.composio_accounts.iter().any(|account| {
+                            account.status.eq_ignore_ascii_case("active")
+                                && account.toolkit_slug.eq_ignore_ascii_case(slug)
+                        })
+                    })
+                    .collect(),
                 runtime: form.runtime,
                 color: form.color,
                 mascot: form.mascot,
@@ -428,10 +539,26 @@ mod tests {
     #[test]
     fn field_tab_order_cycles_both_ways() {
         assert_eq!(Field::Name.next(false), Field::Role);
-        assert_eq!(Field::Instructions.next(false), Field::Name);
-        assert_eq!(Field::Name.next(true), Field::Instructions);
+        assert_eq!(Field::WorkingMethod.next(false), Field::Name);
+        assert_eq!(Field::Name.next(true), Field::WorkingMethod);
         assert_eq!(Field::Role.next(true), Field::Name);
-        for field in [Field::Name, Field::Role, Field::Instructions] {
+        assert_eq!(Field::Role.next_visible(false, false), Field::Instructions);
+        assert_eq!(Field::Name.next_visible(true, false), Field::Instructions);
+        assert_eq!(Field::Instructions.next_visible(false, false), Field::Name);
+        assert_eq!(Field::Role.next_visible(false, true), Field::Instructions);
+        assert_eq!(
+            Field::Instructions.next_visible(false, true),
+            Field::Personality
+        );
+        assert_eq!(Field::WorkingMethod.next_visible(false, true), Field::Name);
+        for field in [
+            Field::Name,
+            Field::Role,
+            Field::Personality,
+            Field::ResponseStyle,
+            Field::WorkingMethod,
+            Field::Instructions,
+        ] {
             assert_eq!(field.next(false).next(true), field);
         }
     }
@@ -455,9 +582,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_pages_have_labels() {
+    fn settings_pages_have_labels_and_skills_is_not_a_setting() {
         for page in SettingsPage::ALL {
             assert!(!page.label().is_empty());
         }
+        assert_eq!(SettingsPage::ALL.len(), 7);
+        assert!(SettingsPage::ALL.contains(&SettingsPage::Composio));
     }
 }

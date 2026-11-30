@@ -5,6 +5,7 @@ members = [
     "apps/desktop",
     "crates/core",
     "crates/harness",
+    "crates/capabilities",
     "crates/runtime",
     "crates/runtime-proto",
 ]

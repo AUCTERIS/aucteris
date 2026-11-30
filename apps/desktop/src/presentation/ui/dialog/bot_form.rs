@@ -45,6 +45,24 @@ impl Shell {
             self.form_field(theme, cx, form, Field::Role, false),
         );
 
+        let personality = self.labelled(
+            theme,
+            Field::Personality.label(),
+            Some("Character traits · Shift+Enter for a new line"),
+            self.form_field(theme, cx, form, Field::Personality, false),
+        );
+        let response_style = self.labelled(
+            theme,
+            Field::ResponseStyle.label(),
+            Some("How it communicates"),
+            self.form_field(theme, cx, form, Field::ResponseStyle, false),
+        );
+        let working_method = self.labelled(
+            theme,
+            Field::WorkingMethod.label(),
+            Some("How it approaches tasks"),
+            self.form_field(theme, cx, form, Field::WorkingMethod, false),
+        );
         let instructions = self.labelled(
             theme,
             Field::Instructions.label(),
@@ -61,7 +79,7 @@ impl Shell {
             .id("form-provider-trigger")
             .role(gpui::Role::Button)
             .aria_label("Choose an agent provider")
-            .tab_index(3)
+            .tab_index(if editing { 6 } else { 3 })
             .focus_visible({
                 let focus = theme.focus;
                 move |style| style.border_1().border_color(focus)
@@ -149,7 +167,7 @@ impl Shell {
                     .role(gpui::Role::Button)
                     .aria_label(format!("Bot color {}", slot + 1))
                     .aria_selected(selected)
-                    .tab_index(4 + slot as isize)
+                    .tab_index(if editing { 7 } else { 4 } + slot as isize)
                     .focus_visible({
                         let focus = theme.focus;
                         move |style| style.border_1().border_color(focus)
@@ -186,7 +204,7 @@ impl Shell {
                     .role(gpui::Role::Button)
                     .aria_label(format!("{} mascot", shape.id_str()))
                     .aria_selected(selected)
-                    .tab_index(12 + shape_index as isize)
+                    .tab_index(if editing { 15 } else { 12 } + shape_index as isize)
                     .focus_visible({
                         let focus = theme.focus;
                         move |style| style.border_1().border_color(focus)
@@ -253,6 +271,141 @@ impl Shell {
             .child(div().w(px(metrics::ROLE_FIELD_WIDTH)).child(role))
             .into_any_element();
 
+        let advanced_fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_2))
+            .child(personality)
+            .child(response_style)
+            .child(working_method)
+            .into_any_element();
+        let mut skill_choices = Vec::new();
+        for (index, skill) in self
+            .skills
+            .iter()
+            .filter(|skill| skill.installed_path.is_some())
+            .enumerate()
+        {
+            let name = skill.name.clone();
+            let action_name = name.clone();
+            skill_choices.push(widgets::segment(
+                ("bot-form-skill", index),
+                &name,
+                form.skills.iter().any(|selected| selected == &name),
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(crate::presentation::ui::dialog::Dialog::Bot(form)) =
+                        this.dialog.as_mut()
+                    {
+                        if let Some(index) = form
+                            .skills
+                            .iter()
+                            .position(|selected| selected == &action_name)
+                        {
+                            form.skills.remove(index);
+                        } else {
+                            form.skills.push(action_name.clone());
+                        }
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        let skills_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(
+                div()
+                    .text_size(px(typo::META))
+                    .text_color(theme.ink_secondary)
+                    .child("Skills"),
+            )
+            .when(skill_choices.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.ink_tertiary)
+                        .child("Aucun skill installé."),
+                )
+            })
+            .children(skill_choices);
+        let mut connector_choices = Vec::new();
+        for (index, toolkit) in self.composio_catalog.iter().enumerate() {
+            let slug = toolkit.slug.clone();
+            let connected = self.composio_accounts.iter().any(|account| {
+                account.status.eq_ignore_ascii_case("active")
+                    && account.toolkit_slug.eq_ignore_ascii_case(&slug)
+            });
+            if !connected {
+                continue;
+            }
+            let action_slug = slug.clone();
+            connector_choices.push(widgets::segment(
+                ("bot-form-composio", index),
+                &toolkit.name,
+                form.composio_connectors
+                    .iter()
+                    .any(|selected| selected.eq_ignore_ascii_case(&slug)),
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(crate::presentation::ui::dialog::Dialog::Bot(form)) =
+                        this.dialog.as_mut()
+                    {
+                        if let Some(index) = form
+                            .composio_connectors
+                            .iter()
+                            .position(|selected| selected.eq_ignore_ascii_case(&action_slug))
+                        {
+                            form.composio_connectors.remove(index);
+                        } else {
+                            form.composio_connectors.push(action_slug.clone());
+                        }
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        let connector_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(
+                div()
+                    .text_size(px(typo::META))
+                    .text_color(theme.ink_secondary)
+                    .child("Connecteurs (autorisations)"),
+            )
+            .child(
+                div()
+                    .text_size(px(typo::TINY))
+                    .text_color(theme.ink_tertiary)
+                    .child("Ces autorisations sont enregistrées, mais pas encore utilisables par l’agent."),
+            )
+            .when(connector_choices.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.ink_tertiary)
+                        .child("Aucun compte connecté. Consultez Plugins → Connecteurs."),
+                )
+            })
+            .children(connector_choices);
+        let sections = super::bot_form_sections(editing);
+        let fields = div()
+            .when(sections.identity_preview, |this| {
+                this.child(identity_preview)
+            })
+            .child(identity_fields)
+            .when(sections.instructions, |this| this.child(instructions))
+            .when(sections.advanced_profile, |this| {
+                this.child(advanced_fields)
+            })
+            .when(sections.provider, |this| {
+                this.child(self.labelled(theme, "Model", None, provider_section))
+            })
+            .child(skills_section)
+            .child(connector_section);
         let body = div()
             .id("dialog-body")
             .flex_1()
@@ -264,10 +417,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(metrics::SPACE_2))
-            .child(identity_preview)
-            .child(identity_fields)
-            .child(instructions)
-            .child(self.labelled(theme, "Model", None, provider_section))
+            .child(fields)
             .into_any_element();
 
         let can_submit = form.can_submit();
@@ -306,7 +456,7 @@ impl Shell {
                     .id("form-create")
                     .role(gpui::Role::Button)
                     .aria_label(if editing { "Save bot" } else { "Create bot" })
-                    .tab_index(21)
+                    .tab_index(if editing { 23 } else { 21 })
                     .focus_visible({
                         let focus = theme.focus;
                         move |style| style.border_1().border_color(focus)

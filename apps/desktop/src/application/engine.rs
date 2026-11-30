@@ -319,6 +319,7 @@ pub struct Engine {
     data_dir: PathBuf,
     available: Vec<AgentCli>,
     sessions: Sessions,
+    composio_credentials: aucteris_runtime::composio_credentials::ComposioCredentials,
     /// Models each CLI reported, keyed by runtime base id.
     live_models: Mutex<HashMap<String, Vec<ModelChoice>>>,
 }
@@ -328,12 +329,24 @@ pub struct BotRunConfig {
     pub runtime: String,
     pub folder: String,
     pub folder_grants: Vec<crate::domain::model::FolderGrant>,
+    pub name: String,
+    pub role: String,
+    pub personality: String,
+    pub response_style: String,
+    pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    /// Persisted bot grants are deliberately not forwarded to a CLI until a
+    /// safe run-scoped local tool transport is available.
+    #[allow(dead_code)]
+    pub composio_connectors: Vec<String>,
     /// Absolute paths the person attached to this turn.
     pub attachments: Vec<String>,
     /// Harness-native session id from the chat's previous turn.
     pub resume: Option<String>,
     pub sandbox: SandboxLevel,
+    /// This run is an Aucteris profile interview; runtime tools must be disabled.
+    pub setup_interview: bool,
 }
 
 /// Absolute, existing, de-duplicated attachment paths.
@@ -390,8 +403,153 @@ impl Engine {
             data_dir,
             available,
             sessions: Sessions::new()?,
+            composio_credentials:
+                aucteris_runtime::composio_credentials::ComposioCredentials::default(),
             live_models: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn composio_configured(&self) -> anyhow::Result<bool> {
+        self.composio_credentials.is_configured()
+    }
+
+    /// Composio uses Tokio-based HTTP inside GPUI callbacks, whose executor is
+    /// not a Tokio runtime. Run one bounded async operation on a dedicated
+    /// current-thread runtime instead of assuming a reactor is present.
+    pub async fn run_composio<T, F>(operation: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("composio-http".to_owned())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|runtime| runtime.block_on(operation))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Composio worker thread panicked")));
+                let _ = sender.send(result);
+            })?;
+        receiver
+            .await
+            .map_err(|_| anyhow::anyhow!("Composio worker thread stopped unexpectedly"))?
+    }
+
+    pub fn composio_runtime_tools_available(&self) -> bool {
+        // None of the currently exposed agent CLIs has a verified safe
+        // transport to a run-scoped local Composio bridge.
+        false
+    }
+
+    fn composio_user_id(&self) -> anyhow::Result<String> {
+        use std::io::Write;
+        let directory = self.data_dir.join("composio");
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = directory.join("local-user-id");
+        if let Ok(value) = std::fs::read_to_string(&path) {
+            let value = value.trim();
+            if !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Ok(value.to_owned());
+            }
+        }
+        let value = format!("octelis_{}", uuid::Uuid::new_v4().simple());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                } else {
+                    Err(error)
+                }
+            })?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(value)
+    }
+
+    fn composio_client(&self) -> anyhow::Result<aucteris_runtime::composio::ComposioApi> {
+        let key = self
+            .composio_credentials
+            .read_for_engine()?
+            .ok_or_else(|| anyhow::anyhow!("Composio Platform is not configured"))?;
+        aucteris_runtime::composio::ComposioApi::new(key.as_str(), self.composio_user_id()?)
+    }
+
+    pub async fn configure_composio(&self, api_key: &str) -> anyhow::Result<()> {
+        let api = aucteris_runtime::composio::ComposioApi::new(api_key, self.composio_user_id()?)?;
+        api.validate_key().await?;
+        self.composio_credentials.save_validated(api_key)
+    }
+
+    pub fn remove_composio(&self) -> anyhow::Result<()> {
+        self.composio_credentials.delete()
+    }
+
+    pub async fn composio_catalog(
+        &self,
+        query: &str,
+    ) -> anyhow::Result<Vec<aucteris_runtime::composio::ComposioToolkit>> {
+        self.composio_client()?.search_toolkits(query).await
+    }
+
+    pub async fn composio_accounts(
+        &self,
+    ) -> anyhow::Result<Vec<aucteris_runtime::composio::ComposioAccount>> {
+        self.composio_client()?.connected_accounts().await
+    }
+
+    pub async fn composio_connect(
+        &self,
+        toolkit_slug: &str,
+    ) -> anyhow::Result<aucteris_runtime::composio::ComposioConnectionLink> {
+        self.composio_client()?.connect(toolkit_slug).await
+    }
+
+    pub async fn composio_disconnect(&self, account_id: &str) -> anyhow::Result<()> {
+        self.composio_client()?.disconnect(account_id).await
+    }
+
+    pub async fn wait_for_composio_account(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<Option<aucteris_runtime::composio::ComposioAccount>> {
+        let api = self.composio_client()?;
+        for _ in 0..90 {
+            if let Some(account) = api.connected_account(account_id).await? {
+                if account.status.eq_ignore_ascii_case("active")
+                    || account.status.eq_ignore_ascii_case("failed")
+                {
+                    return Ok(Some(account));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Ok(None)
     }
 
     pub fn available_runtimes(&self) -> &[AgentCli] {
@@ -549,7 +707,19 @@ impl Engine {
                 SUPPORTED.iter().map(|c| c.id).collect::<Vec<_>>()
             );
         }
-        let full_prompt = compose_prompt(&bot.instructions, prompt);
+        let installed_skills = crate::infrastructure::skills::discover()
+            .into_iter()
+            .filter(|skill| skill.installed_path.is_some())
+            .collect::<Vec<_>>();
+        let available_skills = installed_skills
+            .iter()
+            .filter(|skill| {
+                bot.skills
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&skill.name))
+            })
+            .map(|skill| skill.name.clone())
+            .collect::<Vec<_>>();
         let workspace = crate::infrastructure::storage::expand_home(&bot.folder);
         let assigned_workspace = crate::infrastructure::storage::AppStorage::bot_workspace_path(
             &self.data_dir,
@@ -557,6 +727,21 @@ impl Engine {
         );
         let is_private_workspace = workspace == assigned_workspace;
         std::fs::create_dir_all(&workspace)?;
+        crate::infrastructure::skills::materialize(
+            &installed_skills,
+            &available_skills,
+            &workspace,
+        )?;
+        let full_prompt = compose_prompt(
+            &bot.name,
+            &bot.role,
+            &bot.personality,
+            &bot.response_style,
+            &bot.working_method,
+            &bot.instructions,
+            &available_skills,
+            prompt,
+        );
         #[cfg(unix)]
         if is_private_workspace {
             use std::os::unix::fs::PermissionsExt;
@@ -598,8 +783,21 @@ impl Engine {
             anyhow::bail!("no runtime backend for {:?}", bot.runtime);
         };
         let mcp_external = self.memory_server();
-        let mut sandbox_options = SandboxOptions::from_level(bot.sandbox);
-        if Self::folder_grants_apply(bot.sandbox, &bot.runtime)
+        let effective_sandbox = if bot.setup_interview {
+            SandboxLevel::ReadOnly
+        } else {
+            bot.sandbox
+        };
+        let mut sandbox_options = SandboxOptions::from_level(effective_sandbox);
+        if bot.setup_interview && Self::runtime_base(&bot.runtime) == "claude-code" {
+            sandbox_options.set_claude_disallowed_tools(vec![
+                "Bash(*)".into(),
+                "Task(*)".into(),
+                "Write(*)".into(),
+                "Edit(*)".into(),
+            ]);
+        }
+        if Self::folder_grants_apply(effective_sandbox, &bot.runtime)
             && Self::runtime_base(&bot.runtime) == "claude-code"
         {
             sandbox_options.set_claude_additional_directories(
@@ -620,11 +818,15 @@ impl Engine {
             reasoning: None,
             model_options: Default::default(),
             cwd: workspace.display().to_string(),
-            sandbox: bot.sandbox,
+            sandbox: if bot.setup_interview {
+                SandboxLevel::ReadOnly
+            } else {
+                bot.sandbox
+            },
             sandbox_options: Some(sandbox_options),
             // Full access means exactly that; every other level keeps the
             // harness in its approval mode so the card can gate the call.
-            auto_approve: !Self::requires_approval(bot.sandbox),
+            auto_approve: !bot.setup_interview && !Self::requires_approval(bot.sandbox),
             resume: bot.resume.clone(),
             attachments: canonical_attachments(&bot.attachments),
             worktree: None,
@@ -693,14 +895,312 @@ impl Engine {
     }
 }
 
-/// The prompt the agent receives: standing instructions, then the ask.
-fn compose_prompt(instructions: &str, prompt: &str) -> String {
-    let guidance = "Octelis is a general-purpose assistant. Answer the user's request directly in the conversation. For comparisons, tables, JSON, and CSV, include the actual structured result in your answer instead of only creating files or reporting their paths. Do not create or edit files or run commands unless the user explicitly requests an artifact or an action that requires it. When returning HTML in a fenced html block, tell the user to use the Preview control provided with the block.";
-    let instructions = instructions.trim();
-    if instructions.is_empty() {
-        format!("{guidance}\n\nUser request:\n{prompt}")
+/// Build a consistent system-style profile from the bot's saved identity fields.
+fn compose_prompt(
+    name: &str,
+    role: &str,
+    personality: &str,
+    response_style: &str,
+    working_method: &str,
+    instructions: &str,
+    skills: &[String],
+    prompt: &str,
+) -> String {
+    let guidance = "Aucteris is a general-purpose assistant. Answer the user's request directly in the conversation. For comparisons, tables, JSON, and CSV, include the actual structured result in your answer instead of only creating files or reporting their paths. Do not create or edit files or run commands unless the user explicitly requests an artifact or an action that requires it. When returning HTML in a fenced html block, tell the user to use the Preview control provided with the block.";
+    let mut profile = Vec::new();
+    if !name.trim().is_empty() {
+        profile.push(format!("Identity: {}", name.trim()));
+    }
+    if !role.trim().is_empty() {
+        profile.push(format!("Mission: {}", role.trim()));
+    }
+    if !personality.trim().is_empty() {
+        profile.push(format!("Personality: {}", personality.trim()));
+    }
+    if !response_style.trim().is_empty() {
+        profile.push(format!("Response style: {}", response_style.trim()));
+    }
+    if !working_method.trim().is_empty() {
+        profile.push(format!("Working method: {}", working_method.trim()));
+    }
+    if !instructions.trim().is_empty() {
+        profile.push(format!("Additional instructions: {}", instructions.trim()));
+    }
+    let skill_guidance = if skills.is_empty() {
+        String::new()
     } else {
-        format!("{guidance}\n\nBot instructions:\n{instructions}\n\nUser request:\n{prompt}")
+        format!(
+            "\n\nSkills available (read the SKILL.md before using one):\n{}",
+            skills
+                .iter()
+                .map(|name| format!("- {name}: .aucteris/skills/{name}/SKILL.md"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    if profile.is_empty() {
+        format!("{guidance}{skill_guidance}\n\nUser request:\n{prompt}")
+    } else {
+        format!(
+            "{guidance}\n\nBot profile:\n{}{}\n\nUser request:\n{prompt}",
+            profile.join("\n"),
+            skill_guidance
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotProfileUpdate {
+    pub personality: String,
+    pub response_style: String,
+    pub working_method: String,
+    pub instructions: String,
+}
+
+pub fn parse_bot_profile_update(text: &str) -> anyhow::Result<BotProfileUpdate> {
+    const OPEN: &str = "```aucteris-profile";
+    const MAX_BLOCK: usize = 16_384;
+    const MAX_FIELD: usize = 4_096;
+    let start = text
+        .find(OPEN)
+        .ok_or_else(|| anyhow::anyhow!("profile block missing"))?
+        + OPEN.len();
+    let remainder = text[start..].trim_start_matches([' ', '\t', '\r', '\n']);
+    let end = remainder
+        .find("```")
+        .ok_or_else(|| anyhow::anyhow!("profile block is not closed"))?;
+    let body = remainder[..end].trim();
+    if body.len() > MAX_BLOCK {
+        anyhow::bail!("profile block is too large");
+    }
+    let value: serde_json::Value = serde_json::from_str(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("profile must be an object"))?;
+    let expected = [
+        "personality",
+        "response_style",
+        "working_method",
+        "instructions",
+    ];
+    if object.len() != expected.len() || expected.iter().any(|key| !object.contains_key(*key)) {
+        anyhow::bail!("profile fields do not match the allowed schema");
+    }
+    let field = |key: &str| -> anyhow::Result<String> {
+        let value = object[key]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a string"))?;
+        if value.len() > MAX_FIELD {
+            anyhow::bail!("{key} is too large");
+        }
+        Ok(value.to_string())
+    };
+    Ok(BotProfileUpdate {
+        personality: field("personality")?,
+        response_style: field("response_style")?,
+        working_method: field("working_method")?,
+        instructions: field("instructions")?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSetupQuestion {
+    pub question: String,
+}
+
+pub fn extract_bot_setup_question(text: &str) -> (String, Option<BotSetupQuestion>) {
+    let Ok(question) = parse_bot_setup_question(text) else {
+        return (text.to_string(), None);
+    };
+    let marker = "```aucteris-setup-question";
+    let Some(start) = text.find(marker) else {
+        return (text.to_string(), None);
+    };
+    let Some(relative_end) = text[start + marker.len()..].find("```") else {
+        return (text.to_string(), None);
+    };
+    let end = start + marker.len() + relative_end + 3;
+    let mut visible = text.to_string();
+    visible.replace_range(start..end, "");
+    (visible.trim().to_string(), Some(question))
+}
+
+pub fn parse_bot_setup_question(text: &str) -> anyhow::Result<BotSetupQuestion> {
+    const MARKER: &str = "```aucteris-setup-question";
+    let mut matches = text.match_indices(MARKER);
+    let Some((start, _)) = matches.next() else {
+        anyhow::bail!("setup question proposal not found");
+    };
+    if matches.next().is_some() {
+        anyhow::bail!("multiple setup question proposals found");
+    }
+    let remainder = &text[start + MARKER.len()..];
+    let remainder = remainder.strip_prefix('\n').unwrap_or(remainder);
+    let end = remainder
+        .find("```")
+        .ok_or_else(|| anyhow::anyhow!("setup question proposal is not closed"))?;
+    let body = remainder[..end].trim();
+    if body.len() > 8192 {
+        anyhow::bail!("setup question proposal is too large");
+    }
+    let value: serde_json::Value = serde_json::from_str(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("setup question must be an object"))?;
+    if object.len() != 1 || !object.contains_key("question") {
+        anyhow::bail!("setup question fields do not match the allowed schema");
+    }
+    let question = object["question"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("question must be a string"))?;
+    if question.len() > 4096 {
+        anyhow::bail!("question is too large");
+    }
+    if question.trim().is_empty() {
+        anyhow::bail!("question must not be empty");
+    }
+    Ok(BotSetupQuestion {
+        question: question.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod setup_profile_tests {
+    use super::parse_bot_profile_update;
+
+    #[test]
+    fn parses_only_the_four_approved_profile_fields() {
+        let profile = parse_bot_profile_update("Summary\n```aucteris-profile\n{\"personality\":\"curious\",\"response_style\":\"concise\",\"working_method\":\"verify\",\"instructions\":\"cite sources\"}\n```").unwrap();
+        assert_eq!(profile.personality, "curious");
+        assert_eq!(profile.response_style, "concise");
+        assert_eq!(profile.working_method, "verify");
+        assert_eq!(profile.instructions, "cite sources");
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_unapproved_profile_fields() {
+        assert!(parse_bot_profile_update("ordinary response only").is_err());
+        assert!(parse_bot_profile_update("```aucteris-profile\nnot json\n```").is_err());
+        assert!(parse_bot_profile_update("```aucteris-profile\n{\"personality\":\"x\",\"response_style\":\"x\",\"working_method\":\"x\",\"instructions\":\"x\",\"permissions\":\"all\"}\n```").is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_profile_fields() {
+        let oversized = "x".repeat(4097);
+        let text = format!(
+            "```aucteris-profile\n{{\"personality\":\"{oversized}\",\"response_style\":\"\",\"working_method\":\"\",\"instructions\":\"\"}}\n```"
+        );
+        assert!(parse_bot_profile_update(&text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod setup_question_tests {
+    use super::{extract_bot_setup_question, parse_bot_setup_question};
+
+    #[test]
+    fn parses_question_from_a_fenced_proposal_with_surrounding_text() {
+        let parsed = parse_bot_setup_question(
+            "I have one question.\n```aucteris-setup-question\n{\"question\":\"What tone should I use?\"}\n```\nThanks!",
+        )
+        .unwrap();
+        assert_eq!(parsed.question, "What tone should I use?");
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_invalid_schema_proposals() {
+        assert!(parse_bot_setup_question("ordinary text?").is_err());
+        assert!(parse_bot_setup_question("```aucteris-setup-question\nnope\n```").is_err());
+        assert!(parse_bot_setup_question("```aucteris-setup-question\n{}\n```").is_err());
+        assert!(
+            parse_bot_setup_question(
+                "```aucteris-setup-question\n{\"question\":\"x\",\"role\":\"x\"}\n```"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_bot_setup_question("```aucteris-setup-question\n{\"question\":42}\n```").is_err()
+        );
+    }
+
+    #[test]
+    fn extracts_question_with_escaped_quotes_as_seen_in_transcript() {
+        let text = "```aucteris-setup-question\n{\"question\":\"What personality and tone would you like \\\"kim\\\" to have? (For example: warm and casual, professional and concise, friendly with a bit of humor, or something else.)\"}\n```";
+        let (visible, question) = extract_bot_setup_question(text);
+        assert!(visible.is_empty());
+        assert_eq!(
+            question.unwrap().question,
+            "What personality and tone would you like \"kim\" to have? (For example: warm and casual, professional and concise, friendly with a bit of humor, or something else.)"
+        );
+    }
+
+    #[test]
+    fn extraction_removes_only_a_valid_structured_question_marker() {
+        let (visible, question) = extract_bot_setup_question(
+            "Question for you.\n```aucteris-setup-question\n{\"question\":\"What tone?\"}\n```",
+        );
+        assert_eq!(visible, "Question for you.");
+        assert_eq!(question.unwrap().question, "What tone?");
+
+        let malformed = "```aucteris-setup-question\nnope\n```";
+        let (visible, question) = extract_bot_setup_question(malformed);
+        assert_eq!(visible, malformed);
+        assert!(question.is_none());
+
+        let ordinary = "How should I help?";
+        let (visible, question) = extract_bot_setup_question(ordinary);
+        assert_eq!(visible, ordinary);
+        assert!(question.is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_or_repeated_question_proposals() {
+        let oversized = "x".repeat(4097);
+        let proposal = format!("```aucteris-setup-question\n{{\"question\":\"{oversized}\"}}\n```");
+        assert!(parse_bot_setup_question(&proposal).is_err());
+
+        let repeated = "```aucteris-setup-question\n{\"question\":\"one\"}\n```\n```aucteris-setup-question\n{\"question\":\"two\"}\n```";
+        assert!(parse_bot_setup_question(repeated).is_err());
+    }
+}
+
+#[cfg(test)]
+mod personalization_tests {
+    use super::compose_prompt;
+
+    #[test]
+    fn prompt_includes_only_populated_identity_and_personality_fields() {
+        let prompt = compose_prompt(
+            "Nova",
+            "Research",
+            "Curious and rigorous",
+            "Concise, structured answers",
+            "Verify sources before concluding",
+            "Ask before making assumptions",
+            &[],
+            "Compare two options",
+        );
+        assert!(prompt.contains("Identity: Nova"));
+        assert!(prompt.contains("Mission: Research"));
+        assert!(prompt.contains("Personality: Curious and rigorous"));
+        assert!(prompt.contains("Response style: Concise, structured answers"));
+        assert!(prompt.contains("Working method: Verify sources before concluding"));
+        assert!(prompt.contains("Additional instructions: Ask before making assumptions"));
+        assert!(prompt.ends_with("User request:\nCompare two options"));
+    }
+
+    #[test]
+    fn empty_personality_fields_keep_a_minimal_prompt() {
+        let prompt = compose_prompt("", "", "", "", "", "", &[], "Hello");
+        assert!(prompt.contains("User request:\nHello"));
+        assert!(!prompt.contains("Bot profile:"));
+    }
+
+    #[test]
+    fn prompt_names_assigned_skills_and_workspace_paths() {
+        let prompt = compose_prompt("", "", "", "", "", "", &["web-research".into()], "Hello");
+        assert!(prompt.contains("web-research"));
+        assert!(prompt.contains(".aucteris/skills/web-research/SKILL.md"));
     }
 }
 
@@ -742,6 +1242,18 @@ pub(crate) fn memory_server_config(bin: &Path, dir: &Path) -> serde_json::Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn composio_operations_run_with_a_tokio_reactor_on_a_background_thread() {
+        let value = Engine::run_composio(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            Ok::<_, anyhow::Error>(42)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(value, 42);
+    }
 
     #[test]
     fn memory_server_config_carries_command_and_isolated_directory() {

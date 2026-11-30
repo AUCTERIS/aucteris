@@ -61,6 +61,12 @@ pub enum UiAction {
         message: usize,
         part: usize,
     },
+    ReplyToSetupQuestion {
+        chat: usize,
+        message: usize,
+        part: usize,
+    },
+    CancelSetupQuestionReply,
     SetMode(Mode),
     ToggleSendOnEnter,
     ToggleRuntimeVisibility(String),
@@ -174,6 +180,12 @@ impl Shell {
                 message,
                 part,
             } => self.answer_question_multi(chat, message, part, cx),
+            UiAction::ReplyToSetupQuestion {
+                chat,
+                message,
+                part,
+            } => self.reply_to_setup_question(chat, message, part, cx),
+            UiAction::CancelSetupQuestionReply => self.cancel_setup_question_reply(cx),
             UiAction::SetMode(mode) => self.set_mode(mode, cx),
             UiAction::ToggleSendOnEnter => {
                 self.settings.send_on_enter = !self.settings.send_on_enter;

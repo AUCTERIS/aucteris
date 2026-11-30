@@ -633,14 +633,96 @@ impl Shell {
                     )
                 },
             );
-        let instructions = div()
+        let profile_sections = [
+            ("Personality", bot.personality.as_ref()),
+            ("Response style", bot.response_style.as_ref()),
+            ("Working method", bot.working_method.as_ref()),
+            ("Additional instructions", bot.instructions.as_ref()),
+        ];
+        let profile_rows: Vec<AnyElement> = profile_sections
+            .into_iter()
+            .filter(|(_, content)| !content.trim().is_empty())
+            .map(|(label, content)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(metrics::SPACE_1))
+                    .child(widgets::section_label(label, theme))
+                    .child(
+                        div()
+                            .p(px(metrics::SPACE_3))
+                            .rounded(px(metrics::RADIUS_CARD))
+                            .bg(theme.inset)
+                            .text_size(px(typo::META))
+                            .line_height(px(typo::META_LINE + 2.0))
+                            .text_color(theme.ink_secondary)
+                            .child(content.to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let used_tools = self.workspace.tools_used_by_bot(bot.id);
+        let tool_categories = [
+            crate::domain::model::ToolCategory::Skill,
+            crate::domain::model::ToolCategory::Mcp,
+            crate::domain::model::ToolCategory::Tool,
+        ];
+        let mut tool_sections: Vec<AnyElement> = Vec::new();
+        for category in tool_categories {
+            let names: Vec<_> = used_tools
+                .iter()
+                .filter(|tool| tool.category == category)
+                .map(|tool| tool.name.clone())
+                .collect();
+            let content = if names.is_empty() {
+                "None observed yet".to_string()
+            } else {
+                names.join(" · ")
+            };
+            tool_sections.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(metrics::SPACE_2))
+                    .child(
+                        div()
+                            .text_size(px(typo::TINY))
+                            .text_color(theme.ink_tertiary)
+                            .child(category.label()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_size(px(typo::META))
+                            .text_color(if names.is_empty() {
+                                theme.ink_tertiary
+                            } else {
+                                theme.ink_secondary
+                            })
+                            .child(content),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let tool_inventory = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_2))
             .p(px(metrics::SPACE_3))
             .rounded(px(metrics::RADIUS_CARD))
             .bg(theme.inset)
-            .text_size(px(typo::META))
-            .line_height(px(typo::META_LINE + 2.0))
-            .text_color(theme.ink_secondary)
-            .child(bot.instructions.to_string());
+            .children(tool_sections)
+            .child(
+                div()
+                    .pt(px(metrics::SPACE_1))
+                    .text_size(px(typo::TINY))
+                    .text_color(theme.ink_tertiary)
+                    .child("Usage observed in saved chats · not an assignment list"),
+            );
 
         // Unknown window stays an empty meter: inventing a denominator
         // would make the bar a lie.
@@ -731,13 +813,14 @@ impl Shell {
                             .gap(px(metrics::SPACE_1))
                             .child(permissions_row),
                     )
+                    .when(!profile_rows.is_empty(), |this| this.children(profile_rows))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(metrics::SPACE_2))
-                            .child(widgets::section_label("Instructions", theme))
-                            .child(instructions),
+                            .child(widgets::section_label("Tools used", theme))
+                            .child(tool_inventory),
                     )
                     // Token counts are an Advanced detail.
                     .when(!self.settings.mode.is_simple(), |this| {

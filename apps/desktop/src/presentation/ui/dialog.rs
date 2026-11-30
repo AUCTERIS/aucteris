@@ -21,11 +21,14 @@ use crate::domain::model::{Bot, MascotShape};
 use crate::presentation::theme::{Theme, metrics, text as typo};
 use crate::presentation::ui::shell::Shell;
 use crate::presentation::ui::widgets;
-/// The three text fields of the new-bot form, in Tab order.
+/// The editable text fields of the bot form, in Tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Name,
     Role,
+    Personality,
+    ResponseStyle,
+    WorkingMethod,
     Instructions,
 }
 
@@ -34,13 +37,31 @@ impl Field {
         match self {
             Self::Name => 0,
             Self::Role => 1,
-            Self::Instructions => 2,
+            Self::Personality => 2,
+            Self::ResponseStyle => 3,
+            Self::WorkingMethod => 4,
+            Self::Instructions => 5,
         }
     }
 
     fn next(self, backwards: bool) -> Self {
-        let order = [Self::Name, Self::Role, Self::Instructions];
-        let current = self.index();
+        self.next_visible(backwards, true)
+    }
+
+    fn next_visible(self, backwards: bool, advanced_open: bool) -> Self {
+        let order = if advanced_open {
+            &[
+                Self::Name,
+                Self::Role,
+                Self::Instructions,
+                Self::Personality,
+                Self::ResponseStyle,
+                Self::WorkingMethod,
+            ][..]
+        } else {
+            &[Self::Name, Self::Role, Self::Instructions][..]
+        };
+        let current = order.iter().position(|field| *field == self).unwrap_or(0);
         let next = if backwards {
             (current + order.len() - 1) % order.len()
         } else {
@@ -49,10 +70,43 @@ impl Field {
         order[next]
     }
 
+    fn tab_index(self, editing: bool, advanced_open: bool) -> isize {
+        match self {
+            Self::Name => 0,
+            Self::Role => 1,
+            Self::Instructions => 2,
+            Self::Personality if advanced_open => {
+                if editing {
+                    3
+                } else {
+                    4
+                }
+            }
+            Self::ResponseStyle if advanced_open => {
+                if editing {
+                    4
+                } else {
+                    5
+                }
+            }
+            Self::WorkingMethod if advanced_open => {
+                if editing {
+                    5
+                } else {
+                    6
+                }
+            }
+            _ => -1,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
             Self::Role => "Role",
+            Self::Personality => "Personality",
+            Self::ResponseStyle => "Response style",
+            Self::WorkingMethod => "Working method",
             Self::Instructions => "Instructions",
         }
     }
@@ -68,12 +122,20 @@ pub struct BotForm {
     pub target: Option<u32>,
     pub name: String,
     pub role: String,
+    pub personality: String,
+    pub response_style: String,
+    pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    pub composio_connectors: Vec<String>,
+    /// Progressive disclosure: collapsed on creation, open while editing a saved bot.
+    pub advanced_open: bool,
     pub runtime: String,
     pub color: usize,
     pub mascot: MascotShape,
     pub active: Field,
-    pub focus: [FocusHandle; 3],
+    pub focus: [FocusHandle; 6],
+    pub advanced_focus: FocusHandle,
     pub provider: ProviderPicker,
 }
 
@@ -82,40 +144,63 @@ pub(crate) struct BotFormSubmission {
     pub target: Option<u32>,
     pub name: String,
     pub role: String,
+    pub personality: String,
+    pub response_style: String,
+    pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    pub composio_connectors: Vec<String>,
     pub runtime: String,
     pub color: usize,
     pub mascot: MascotShape,
 }
 
 impl BotForm {
-    pub fn new(runtime: String, color: usize, focus: [FocusHandle; 3]) -> Self {
+    pub fn new(runtime: String, color: usize, focus: [FocusHandle; 7]) -> Self {
+        let advanced_focus = focus[6].clone();
+        let focus = std::array::from_fn(|index| focus[index].clone());
         Self {
             target: None,
             name: String::new(),
             role: "General".to_string(),
+            personality: String::new(),
+            response_style: String::new(),
+            working_method: String::new(),
             instructions: String::new(),
+            skills: Vec::new(),
+            composio_connectors: Vec::new(),
+            advanced_open: false,
             runtime,
             color,
             mascot: MascotShape::default(),
             active: Field::Name,
             focus,
+            advanced_focus,
             provider: ProviderPicker::default(),
         }
     }
 
     /// Open the form on an existing bot: every field starts at its current value.
-    pub fn from_bot(bot: &Bot, focus: [FocusHandle; 3]) -> Self {
+    pub fn from_bot(bot: &Bot, focus: [FocusHandle; 7]) -> Self {
+        let advanced_focus = focus[6].clone();
+        let focus = std::array::from_fn(|index| focus[index].clone());
         Self {
             target: Some(bot.id),
             name: bot.name.to_string(),
             role: bot.role.to_string(),
+            personality: bot.personality.to_string(),
+            response_style: bot.response_style.to_string(),
+            working_method: bot.working_method.to_string(),
             instructions: bot.instructions.to_string(),
+            skills: bot.skills.clone(),
+            composio_connectors: bot.composio_connectors.clone(),
+            advanced_open: true,
             runtime: bot.runtime.to_string(),
             color: bot.color,
             mascot: bot.mascot,
             active: Field::Name,
             focus,
+            advanced_focus,
             provider: ProviderPicker::default(),
         }
     }
@@ -128,6 +213,9 @@ impl BotForm {
         match field {
             Field::Name => &self.name,
             Field::Role => &self.role,
+            Field::Personality => &self.personality,
+            Field::ResponseStyle => &self.response_style,
+            Field::WorkingMethod => &self.working_method,
             Field::Instructions => &self.instructions,
         }
     }
@@ -136,12 +224,15 @@ impl BotForm {
         match field {
             Field::Name => &mut self.name,
             Field::Role => &mut self.role,
+            Field::Personality => &mut self.personality,
+            Field::ResponseStyle => &mut self.response_style,
+            Field::WorkingMethod => &mut self.working_method,
             Field::Instructions => &mut self.instructions,
         }
     }
 
     fn can_submit(&self) -> bool {
-        !self.name.trim().is_empty() && !self.runtime.is_empty()
+        bot_creation_valid(&self.name, &self.role, &self.runtime)
     }
 }
 
@@ -187,16 +278,18 @@ pub enum SettingsPage {
     Behavior,
     Shortcuts,
     About,
+    Composio,
 }
 
 impl SettingsPage {
-    pub(super) const ALL: [SettingsPage; 6] = [
+    pub(super) const ALL: [SettingsPage; 7] = [
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Providers,
         SettingsPage::Behavior,
         SettingsPage::Shortcuts,
         SettingsPage::About,
+        SettingsPage::Composio,
     ];
 
     fn label(self) -> &'static str {
@@ -207,6 +300,7 @@ impl SettingsPage {
             Self::Behavior => "Behavior",
             Self::Shortcuts => "Shortcuts",
             Self::About => "About",
+            Self::Composio => "Composio",
         }
     }
 }
@@ -440,11 +534,17 @@ impl Shell {
         let active = form.active == field;
         let value = form.text(field).to_string();
         let empty = value.is_empty();
-        let tall = field == Field::Instructions;
+        let tall = matches!(
+            field,
+            Field::Personality | Field::ResponseStyle | Field::WorkingMethod | Field::Instructions
+        );
         let placeholder = match field {
             Field::Name => "Ada",
             Field::Role => "Research",
-            Field::Instructions => "How this bot should work",
+            Field::Personality => "Curious, calm, rigorous, empathetic…",
+            Field::ResponseStyle => "Concise, structured, with examples when useful…",
+            Field::WorkingMethod => "Clarify the goal, plan, then verify the result…",
+            Field::Instructions => "Boundaries, priorities, or context specific to this bot…",
         };
         let text_color = if empty { theme.ink_tertiary } else { theme.ink };
         let font = if mono {
@@ -474,7 +574,7 @@ impl Shell {
             .id(("field", field.index()))
             .role(gpui::Role::TextInput)
             .aria_label(field.label())
-            .tab_index(field.index() as isize)
+            .tab_index(field.tab_index(form.editing(), form.advanced_open))
             .focus_visible({
                 let focus = theme.focus;
                 move |style| style.border_1().border_color(focus)
@@ -558,6 +658,23 @@ impl Shell {
 /// off phase keep the same text and hide the caret by coloring it like the
 /// field background. Keeping the text stable prevents the whole line from
 /// repainting on every blink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BotFormSections {
+    identity_preview: bool,
+    instructions: bool,
+    advanced_profile: bool,
+    provider: bool,
+}
+
+fn bot_form_sections(editing: bool) -> BotFormSections {
+    BotFormSections {
+        identity_preview: true,
+        instructions: true,
+        advanced_profile: editing,
+        provider: true,
+    }
+}
+
 pub(crate) fn caret_spans(
     value: &str,
     placeholder: &str,
@@ -583,9 +700,50 @@ pub(crate) fn caret_spans(
     )
 }
 
+fn bot_creation_valid(name: &str, role: &str, runtime: &str) -> bool {
+    !name.trim().is_empty() && !role.trim().is_empty() && !runtime.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::caret_spans;
+    use super::{Field, bot_creation_valid, bot_form_sections, caret_spans};
+
+    #[test]
+    fn creation_form_keeps_bot_identity_instructions_and_runtime_controls() {
+        let sections = bot_form_sections(false);
+        assert!(sections.identity_preview);
+        assert!(sections.instructions);
+        assert!(sections.provider);
+        assert!(!sections.advanced_profile);
+    }
+
+    #[test]
+    fn base_form_tab_order_skips_hidden_advanced_fields() {
+        assert_eq!(Field::Name.next_visible(false, false), Field::Role);
+        assert_eq!(Field::Role.next_visible(false, false), Field::Instructions);
+        assert_eq!(Field::Instructions.tab_index(false, false), 2);
+        assert_eq!(Field::Personality.tab_index(false, false), -1);
+        assert_eq!(Field::Instructions.next_visible(false, false), Field::Name);
+    }
+
+    #[test]
+    fn expanded_form_tab_order_includes_advanced_fields_after_instructions() {
+        assert_eq!(
+            Field::Instructions.next_visible(false, true),
+            Field::Personality
+        );
+        assert_eq!(Field::WorkingMethod.next_visible(false, true), Field::Name);
+        assert_eq!(Field::Instructions.tab_index(false, true), 2);
+        assert_eq!(Field::Personality.tab_index(false, true), 4);
+        assert_eq!(Field::Personality.tab_index(true, true), 3);
+    }
+
+    #[test]
+    fn bot_creation_requires_only_name_role_and_runtime() {
+        assert!(bot_creation_valid("Nori", "Researcher", "codex"));
+        assert!(!bot_creation_valid("Nori", "  ", "codex"));
+        assert!(!bot_creation_valid("  ", "Researcher", "codex"));
+    }
 
     #[test]
     fn caret_follows_the_last_character() {

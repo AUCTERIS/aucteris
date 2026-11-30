@@ -9,13 +9,18 @@ publish = false
 anyhow.workspace = true
 aucteris-core.workspace = true
 aucteris-harness.workspace = true
+aucteris-runtime = { path = "../../crates/runtime" }
+aucteris-runtime-proto = { path = "../../crates/runtime-proto" }
 chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 unicode-segmentation.workspace = true
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
 
 [dev-dependencies]
 tempfile = "3"

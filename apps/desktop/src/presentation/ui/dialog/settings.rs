@@ -36,6 +36,7 @@ impl Shell {
                 SettingsPage::Behavior => ("sliders", "Message composer"),
                 SettingsPage::Shortcuts => ("terminal", "Keyboard commands"),
                 SettingsPage::About => ("bot", "App details"),
+                SettingsPage::Composio => ("plug", "Connected services"),
             };
             let hover = theme.hover_wash();
             navigation.push(
@@ -112,6 +113,7 @@ impl Shell {
             SettingsPage::Behavior => self.settings_behavior(theme, cx),
             SettingsPage::Shortcuts => self.settings_shortcuts(theme),
             SettingsPage::About => self.settings_about(theme),
+            SettingsPage::Composio => self.settings_composio(theme, cx),
         };
 
         let body = div()
@@ -258,6 +260,82 @@ impl Shell {
                 appearance.into_any_element(),
             ))
             .into_any_element()
+    }
+
+    fn settings_composio(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.composio_status.configured;
+        let key_field = div()
+            .id("composio-platform-key")
+            .role(gpui::Role::TextInput)
+            .aria_label("Clé API Platform Composio")
+            .aria_placeholder("composio_…")
+            .tab_index(0)
+            .focus_visible({
+                let focus = theme.focus;
+                move |style| style.border_1().border_color(focus)
+            })
+            .w_full()
+            .h(px(metrics::CONTROL_MD))
+            .px(px(metrics::SPACE_2))
+            .flex()
+            .items_center()
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.hairline)
+            .text_size(px(typo::META))
+            .text_color(if self.composio_key_input.is_empty() {
+                theme.ink_tertiary
+            } else {
+                theme.ink
+            })
+            .child(if self.composio_key_input.is_empty() {
+                "Saisir la clé Platform…".to_string()
+            } else {
+                "•".repeat(self.composio_key_input.chars().count())
+            })
+            .track_focus(&self.dialog_focus)
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.dialog_focus.clone(), cx);
+            }));
+        let hover = theme.hover_wash();
+        let save = div()
+            .id("composio-key-save")
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .px(px(metrics::SPACE_3))
+            .py(px(metrics::SPACE_2))
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.accent)
+            .text_color(theme.ink)
+            .text_size(px(typo::META))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(|this, _, _, cx| this.save_composio_key(cx)))
+            .child(if self.composio_key_busy {
+                "Vérification…"
+            } else {
+                "Tester et enregistrer"
+            });
+        let remove = div()
+            .id("composio-key-remove")
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .px(px(metrics::SPACE_3))
+            .py(px(metrics::SPACE_2))
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.raised)
+            .text_color(theme.ink_secondary)
+            .text_size(px(typo::META))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.remove_composio_key(cx)))
+            .child("Retirer la clé");
+        let content = div().flex().flex_col().gap(px(metrics::SPACE_3))
+            .child(Self::settings_section(theme, "Composio Platform", "Configuration globale de cette installation Octelis. La clé reste dans le coffre système et n’est jamais associée à un bot ou à un runtime.", key_field.into_any_element()))
+            .child(div().flex().items_center().gap(px(metrics::SPACE_2)).child(save).when(status, |row| row.child(remove)))
+            .child(div().text_size(px(typo::META)).text_color(theme.ink_tertiary).child(if status { "Clé configurée dans le coffre système." } else { "Aucune clé configurée." }))
+            .child(div().text_size(px(typo::META)).text_color(theme.warning).child("Les connecteurs ne sont pas encore transmis aux agents : aucun transport local sûr, limité au bot et au run, n’a été validé."));
+        content.into_any_element()
     }
 
     fn settings_providers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
