@@ -92,6 +92,10 @@ struct PersistedBot {
     #[serde(default)]
     folder_grants: Vec<FolderGrant>,
     #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    composio_connectors: Vec<String>,
+    #[serde(default)]
     personality: String,
     #[serde(default)]
     response_style: String,
@@ -428,6 +432,8 @@ impl From<PersistedWorkspace> for Workspace {
                     bot.folder_grants
                 },
                 allowed_folders: bot.allowed_folders,
+                skills: bot.skills,
+                composio_connectors: bot.composio_connectors,
                 personality: bot.personality.into(),
                 response_style: bot.response_style.into(),
                 working_method: bot.working_method.into(),
@@ -475,6 +481,8 @@ impl From<&Bot> for PersistedBot {
                 .map(|grant| grant.path.clone())
                 .collect(),
             folder_grants: bot.folder_grants.clone(),
+            skills: bot.skills.clone(),
+            composio_connectors: bot.composio_connectors.clone(),
             personality: bot.personality.to_string(),
             response_style: bot.response_style.to_string(),
             working_method: bot.working_method.to_string(),
@@ -883,6 +891,8 @@ mod tests {
             folder: "/tmp".into(),
             allowed_folders: Vec::new(),
             folder_grants: Vec::new(),
+            skills: Vec::new(),
+            composio_connectors: Vec::new(),
             personality: String::new().into(),
             response_style: String::new().into(),
             working_method: String::new().into(),
@@ -915,6 +925,35 @@ mod tests {
         });
         workspace.selected = 0;
         workspace
+    }
+
+    #[test]
+    fn composio_toolkit_permissions_round_trip_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path());
+        let mut workspace = workspace_with_parts(Vec::new());
+        workspace.bots[0].composio_connectors = vec!["gmail".into(), "google_calendar".into()];
+        storage.save(&workspace, &Settings::default()).unwrap();
+        let (loaded, _) = storage.load();
+        assert_eq!(
+            loaded.bots[0].composio_connectors,
+            ["gmail", "google_calendar"]
+        );
+        let persisted = std::fs::read_to_string(storage.path).unwrap();
+        assert!(persisted.contains("google_calendar"));
+        assert!(!persisted.to_ascii_lowercase().contains("api_key"));
+        assert!(!persisted.contains("platform-secret"));
+    }
+
+    #[test]
+    fn legacy_bot_json_without_composio_assignment_defaults_to_empty() {
+        let raw = serde_json::json!({
+            "id": 1, "name": "Scout", "role": "Research", "color": 0,
+            "mascot": "circle", "runtime": "codex", "folder": "/tmp",
+            "instructions": "", "tokens": 0
+        });
+        let bot: PersistedBot = serde_json::from_value(raw).unwrap();
+        assert!(bot.composio_connectors.is_empty());
     }
 
     #[test]
@@ -1049,6 +1088,7 @@ mod tests {
         let storage = AppStorage::new(dir.path());
         let mut workspace = workspace_with_parts(all_parts());
         let bot = workspace.bot_mut(1).unwrap();
+        bot.skills = vec!["web-research".into(), "summarize".into()];
         bot.personality = "Curious and rigorous".into();
         bot.response_style = "Concise and structured".into();
         bot.working_method = "Verify sources".into();
@@ -1063,6 +1103,7 @@ mod tests {
             "Concise and structured"
         );
         assert_eq!(loaded.bots[0].working_method.as_ref(), "Verify sources");
+        assert_eq!(loaded.bots[0].skills, ["web-research", "summarize"]);
         assert_eq!(format!("{:?}", loaded.chats[0].messages[0].parts), expected);
         assert_eq!(loaded.chats[0].session_id.as_deref(), Some("sess-1"));
     }
@@ -1082,6 +1123,7 @@ mod tests {
             workspace.bots[0].setup_status,
             crate::domain::model::BotSetupStatus::Complete
         );
+        assert!(workspace.bots[0].skills.is_empty());
     }
 
     #[test]

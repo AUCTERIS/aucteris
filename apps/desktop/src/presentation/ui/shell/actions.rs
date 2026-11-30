@@ -431,6 +431,18 @@ impl Shell {
     }
 
     pub(crate) fn save_bot(&mut self, form: BotFormSubmission, cx: &mut Context<Self>) {
+        let selected_skills = form
+            .skills
+            .iter()
+            .filter_map(|name| {
+                self.skills
+                    .iter()
+                    .find(|skill| {
+                        skill.installed_path.is_some() && skill.name.eq_ignore_ascii_case(name)
+                    })
+                    .map(|skill| skill.name.clone())
+            })
+            .collect::<Vec<_>>();
         if let Some(id) = form.target {
             if let Some(bot) = self.workspace.bot_mut(id) {
                 bot.name = form.name.clone().into();
@@ -440,6 +452,20 @@ impl Shell {
                 bot.working_method = form.working_method.into();
                 bot.runtime = form.runtime.into();
                 bot.instructions = form.instructions.into();
+                bot.skills = selected_skills.clone();
+                if self.composio_loaded {
+                    bot.composio_connectors = form
+                        .composio_connectors
+                        .iter()
+                        .filter(|slug| {
+                            self.composio_accounts.iter().any(|account| {
+                                account.status.eq_ignore_ascii_case("active")
+                                    && account.toolkit_slug.eq_ignore_ascii_case(slug)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                }
                 bot.color = form.color;
                 bot.mascot = form.mascot;
             }
@@ -493,6 +519,20 @@ impl Shell {
             folder: folder.to_string_lossy().to_string().into(),
             allowed_folders: Vec::new(),
             folder_grants: Vec::new(),
+            skills: selected_skills,
+            composio_connectors: if self.composio_loaded {
+                form.composio_connectors
+                    .into_iter()
+                    .filter(|slug| {
+                        self.composio_accounts.iter().any(|account| {
+                            account.status.eq_ignore_ascii_case("active")
+                                && account.toolkit_slug.eq_ignore_ascii_case(slug)
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             personality: form.personality.into(),
             response_style: form.response_style.into(),
             working_method: form.working_method.into(),

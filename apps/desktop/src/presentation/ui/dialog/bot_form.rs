@@ -279,6 +279,118 @@ impl Shell {
             .child(response_style)
             .child(working_method)
             .into_any_element();
+        let mut skill_choices = Vec::new();
+        for (index, skill) in self
+            .skills
+            .iter()
+            .filter(|skill| skill.installed_path.is_some())
+            .enumerate()
+        {
+            let name = skill.name.clone();
+            let action_name = name.clone();
+            skill_choices.push(widgets::segment(
+                ("bot-form-skill", index),
+                &name,
+                form.skills.iter().any(|selected| selected == &name),
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(crate::presentation::ui::dialog::Dialog::Bot(form)) =
+                        this.dialog.as_mut()
+                    {
+                        if let Some(index) = form
+                            .skills
+                            .iter()
+                            .position(|selected| selected == &action_name)
+                        {
+                            form.skills.remove(index);
+                        } else {
+                            form.skills.push(action_name.clone());
+                        }
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        let skills_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(
+                div()
+                    .text_size(px(typo::META))
+                    .text_color(theme.ink_secondary)
+                    .child("Skills"),
+            )
+            .when(skill_choices.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.ink_tertiary)
+                        .child("Aucun skill installé."),
+                )
+            })
+            .children(skill_choices);
+        let mut connector_choices = Vec::new();
+        for (index, toolkit) in self.composio_catalog.iter().enumerate() {
+            let slug = toolkit.slug.clone();
+            let connected = self.composio_accounts.iter().any(|account| {
+                account.status.eq_ignore_ascii_case("active")
+                    && account.toolkit_slug.eq_ignore_ascii_case(&slug)
+            });
+            if !connected {
+                continue;
+            }
+            let action_slug = slug.clone();
+            connector_choices.push(widgets::segment(
+                ("bot-form-composio", index),
+                &toolkit.name,
+                form.composio_connectors
+                    .iter()
+                    .any(|selected| selected.eq_ignore_ascii_case(&slug)),
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(crate::presentation::ui::dialog::Dialog::Bot(form)) =
+                        this.dialog.as_mut()
+                    {
+                        if let Some(index) = form
+                            .composio_connectors
+                            .iter()
+                            .position(|selected| selected.eq_ignore_ascii_case(&action_slug))
+                        {
+                            form.composio_connectors.remove(index);
+                        } else {
+                            form.composio_connectors.push(action_slug.clone());
+                        }
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        let connector_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(metrics::SPACE_1))
+            .child(
+                div()
+                    .text_size(px(typo::META))
+                    .text_color(theme.ink_secondary)
+                    .child("Connecteurs (autorisations)"),
+            )
+            .child(
+                div()
+                    .text_size(px(typo::TINY))
+                    .text_color(theme.ink_tertiary)
+                    .child("Ces autorisations sont enregistrées, mais pas encore utilisables par l’agent."),
+            )
+            .when(connector_choices.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(typo::TINY))
+                        .text_color(theme.ink_tertiary)
+                        .child("Aucun compte connecté. Consultez Plugins → Connecteurs."),
+                )
+            })
+            .children(connector_choices);
         let sections = super::bot_form_sections(editing);
         let fields = div()
             .when(sections.identity_preview, |this| {
@@ -291,7 +403,9 @@ impl Shell {
             })
             .when(sections.provider, |this| {
                 this.child(self.labelled(theme, "Model", None, provider_section))
-            });
+            })
+            .child(skills_section)
+            .child(connector_section);
         let body = div()
             .id("dialog-body")
             .flex_1()

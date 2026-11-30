@@ -335,6 +335,10 @@ pub struct Bot {
     pub allowed_folders: Vec<String>,
     /// Explicit per-directory rights. Legacy paths are migrated as read-only.
     pub folder_grants: Vec<FolderGrant>,
+    /// App-owned skill names selected for this bot.
+    pub skills: Vec<String>,
+    /// Composio toolkit slugs selected for this bot (permissions only).
+    pub composio_connectors: Vec<String>,
     /// Stable character traits that guide how the bot behaves.
     pub personality: SharedString,
     /// Preferred answer format and communication style.

@@ -126,6 +126,8 @@ pub struct BotForm {
     pub response_style: String,
     pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    pub composio_connectors: Vec<String>,
     /// Progressive disclosure: collapsed on creation, open while editing a saved bot.
     pub advanced_open: bool,
     pub runtime: String,
@@ -146,6 +148,8 @@ pub(crate) struct BotFormSubmission {
     pub response_style: String,
     pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    pub composio_connectors: Vec<String>,
     pub runtime: String,
     pub color: usize,
     pub mascot: MascotShape,
@@ -163,6 +167,8 @@ impl BotForm {
             response_style: String::new(),
             working_method: String::new(),
             instructions: String::new(),
+            skills: Vec::new(),
+            composio_connectors: Vec::new(),
             advanced_open: false,
             runtime,
             color,
@@ -186,6 +192,8 @@ impl BotForm {
             response_style: bot.response_style.to_string(),
             working_method: bot.working_method.to_string(),
             instructions: bot.instructions.to_string(),
+            skills: bot.skills.clone(),
+            composio_connectors: bot.composio_connectors.clone(),
             advanced_open: true,
             runtime: bot.runtime.to_string(),
             color: bot.color,
@@ -264,45 +272,37 @@ impl TeamForm {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
-    Plugins,
     General,
     Appearance,
     Providers,
     Behavior,
     Shortcuts,
     About,
+    Composio,
 }
 
 impl SettingsPage {
     pub(super) const ALL: [SettingsPage; 7] = [
-        SettingsPage::Plugins,
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Providers,
         SettingsPage::Behavior,
         SettingsPage::Shortcuts,
         SettingsPage::About,
+        SettingsPage::Composio,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Plugins => "Plugins",
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Providers => "Providers",
             Self::Behavior => "Behavior",
             Self::Shortcuts => "Shortcuts",
             Self::About => "About",
+            Self::Composio => "Composio",
         }
     }
-}
-
-/// Which plugin family the Plugins page lists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PluginsFilter {
-    #[default]
-    Skills,
-    Connectors,
 }
 
 /// One pickable entry in the provider dropdown: a CLI default or one of the

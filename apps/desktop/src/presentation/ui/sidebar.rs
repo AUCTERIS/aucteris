@@ -10,7 +10,6 @@ use gpui::{
 
 use crate::domain::model::{Bot, Chat, Presence};
 use crate::presentation::theme::{Theme, metrics, text as typo};
-use crate::presentation::ui::dialog::SettingsPage;
 use crate::presentation::ui::shell::{ContextTarget, Shell};
 use crate::presentation::ui::widgets;
 
@@ -31,6 +30,10 @@ fn sidebar_navigation_direction(key: &str, modified: bool) -> Option<SidebarDire
     }
 }
 
+fn plugins_subnavigation_activation(key: &str) -> bool {
+    matches!(key, "enter" | "space")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContextAction {
     Pin,
@@ -39,6 +42,63 @@ enum ContextAction {
 }
 
 impl Shell {
+    fn plugins_subnavigation_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        page: super::shell::Page,
+        selected: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .aria_toggled(if selected {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .tab_index(0)
+            .focus_visible({
+                let focus = theme.focus;
+                move |style| style.border_1().border_color(focus)
+            })
+            .h(px(metrics::CONTROL_MD))
+            .w_full()
+            .pl(px(metrics::SPACE_4))
+            .pr(px(metrics::SPACE_2))
+            .flex()
+            .items_center()
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .when(selected, |row| row.bg(theme.control))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.raised_hover))
+            .on_click(cx.listener(move |this, _, _window, cx| match page {
+                super::shell::Page::Skills => this.show_skills(cx),
+                super::shell::Page::Connectors => this.show_connectors(cx),
+                super::shell::Page::Chat => this.show_plugins(cx),
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if plugins_subnavigation_activation(event.keystroke.key.as_str()) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        match page {
+                            super::shell::Page::Skills => this.show_skills(cx),
+                            super::shell::Page::Connectors => this.show_connectors(cx),
+                            super::shell::Page::Chat => this.show_plugins(cx),
+                        }
+                    }
+                }),
+            )
+            .text_size(px(typo::META))
+            .text_color(theme.ink_secondary)
+            .child(label)
+            .into_any_element()
+    }
+
     fn room_mascot_mark(&self, chat: &Chat, theme: &Theme, size: f32) -> AnyElement {
         let members: Vec<_> = chat
             .members
@@ -1150,12 +1210,11 @@ impl Shell {
                     .justify_start()
                     .gap(px(metrics::SPACE_2))
                     .rounded(px(metrics::RADIUS_CONTROL))
+                    .when(self.page.is_plugins_page(), |row| row.bg(theme.raised))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.raised_hover))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_settings_page(SettingsPage::Plugins, window, cx)
-                    }))
-                    .child(widgets::icon("globe", 16.0, theme.ink_secondary))
+                    .on_click(cx.listener(|this, _event, _window, cx| this.show_plugins(cx)))
+                    .child(widgets::icon("sparkle", 16.0, theme.ink_secondary))
                     .child(
                         div()
                             .text_size(px(typo::META))
@@ -1163,6 +1222,25 @@ impl Shell {
                             .child("Plugins"),
                     ),
             )
+            .when(self.page.is_plugins_page(), |sidebar| {
+                sidebar
+                    .child(self.plugins_subnavigation_row(
+                        "sidebar-plugin-skills",
+                        "Skills",
+                        super::shell::Page::Skills,
+                        self.page == super::shell::Page::Skills,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.plugins_subnavigation_row(
+                        "sidebar-plugin-connectors",
+                        "Connecteurs",
+                        super::shell::Page::Connectors,
+                        self.page == super::shell::Page::Connectors,
+                        theme,
+                        cx,
+                    ))
+            })
             .child(
                 div()
                     .id("sidebar-settings")
@@ -1193,7 +1271,15 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{SidebarDirection, sidebar_navigation_direction};
+    use super::{SidebarDirection, plugins_subnavigation_activation, sidebar_navigation_direction};
+
+    #[test]
+    fn plugins_subnavigation_activates_with_enter_and_space_only() {
+        assert!(plugins_subnavigation_activation("enter"));
+        assert!(plugins_subnavigation_activation("space"));
+        assert!(!plugins_subnavigation_activation("escape"));
+        assert!(!plugins_subnavigation_activation("up"));
+    }
 
     #[test]
     fn sidebar_rows_navigate_with_unmodified_vertical_arrows() {

@@ -9,4 +9,5 @@ pub mod composer;
 pub mod dialog;
 pub mod shell;
 pub mod sidebar;
+pub mod skills;
 pub mod widgets;

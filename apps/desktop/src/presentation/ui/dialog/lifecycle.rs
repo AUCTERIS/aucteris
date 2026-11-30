@@ -58,6 +58,7 @@ impl Shell {
             return;
         };
         let focus = Self::form_focuses(cx);
+        self.refresh_composio(cx);
         self.dialog = Some(Dialog::Bot(Box::new(BotForm::from_bot(&bot, focus))));
         self.caret_visible = true;
         self.create_menu_open = false;
@@ -77,6 +78,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.dialog = Some(Dialog::Settings(page));
+        if page == SettingsPage::Composio {
+            self.refresh_composio(cx);
+        }
         self.caret_visible = true;
         self.create_menu_open = false;
         self.panel_picker.open = false;
@@ -170,6 +174,49 @@ impl Shell {
         }
         // Typing keeps the caret lit; the blink loop owns it from here.
         self.caret_visible = true;
+        if matches!(self.dialog, Some(Dialog::Settings(SettingsPage::Composio))) {
+            if (modifiers.control || modifiers.platform) && key == "v" {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    self.composio_key_input
+                        .push_str(&text.replace(['\r', '\n'], ""));
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                }
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.close_dialog(window, cx);
+                    return;
+                }
+                "backspace" => {
+                    self.composio_key_input.pop();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.save_composio_key(cx);
+                    return;
+                }
+                "tab" => return,
+                _ if !modifiers.control && !modifiers.platform => {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .or_else(|| (key == "space").then(|| " ".to_string()));
+                    if let Some(typed) = typed.filter(|text| !text.is_empty()) {
+                        self.composio_key_input.push_str(&typed);
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if key == "escape" {
             if let Some(Dialog::Bot(form)) = self.dialog.as_mut()
@@ -421,6 +468,25 @@ impl Shell {
                 response_style,
                 working_method,
                 instructions,
+                skills: form
+                    .skills
+                    .into_iter()
+                    .filter(|name| {
+                        self.skills
+                            .iter()
+                            .any(|skill| skill.installed_path.is_some() && skill.name == *name)
+                    })
+                    .collect(),
+                composio_connectors: form
+                    .composio_connectors
+                    .into_iter()
+                    .filter(|slug| {
+                        self.composio_accounts.iter().any(|account| {
+                            account.status.eq_ignore_ascii_case("active")
+                                && account.toolkit_slug.eq_ignore_ascii_case(slug)
+                        })
+                    })
+                    .collect(),
                 runtime: form.runtime,
                 color: form.color,
                 mascot: form.mascot,
@@ -516,9 +582,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_pages_have_labels() {
+    fn settings_pages_have_labels_and_skills_is_not_a_setting() {
         for page in SettingsPage::ALL {
             assert!(!page.label().is_empty());
         }
+        assert_eq!(SettingsPage::ALL.len(), 7);
+        assert!(SettingsPage::ALL.contains(&SettingsPage::Composio));
     }
 }

@@ -216,7 +216,102 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.create_menu_open && event.keystroke.key == "escape" {
+        if self.page == crate::presentation::ui::shell::Page::Connectors && self.dialog.is_none() {
+            let modifiers = event.keystroke.modifiers;
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    if !self.composio_query.is_empty() {
+                        self.composio_query.clear();
+                        self.search_composio(String::new(), cx);
+                    }
+                    return;
+                }
+                "c" if (modifiers.control || modifiers.platform)
+                    && !self.composio_query.is_empty() =>
+                {
+                    return;
+                }
+                "v" if modifiers.control || modifiers.platform => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        self.composio_query.push_str(&text);
+                        self.search_composio(self.composio_query.clone(), cx);
+                    }
+                    return;
+                }
+                "backspace" if !modifiers.control && !modifiers.platform => {
+                    self.composio_query.pop();
+                    self.search_composio(self.composio_query.clone(), cx);
+                    return;
+                }
+                "enter" => return,
+                key if !modifiers.control && !modifiers.platform => {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .or_else(|| (key == "space").then(|| " ".to_string()));
+                    if let Some(typed) = typed.filter(|text| !text.is_empty()) {
+                        self.composio_query.push_str(&typed);
+                        self.search_composio(self.composio_query.clone(), cx);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self
+            .page
+            .captures_skills_typing(self.searching || !self.search.is_empty())
+            && self.dialog.is_none()
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    let consumed = super::has_skills_escape_action(
+                        self.pending_skill_remove.is_some(),
+                        self.selected_skill.is_some(),
+                        !self.skills_search.is_empty(),
+                    );
+                    if self.pending_skill_remove.take().is_some() {
+                        cx.notify();
+                    } else if self.selected_skill.take().is_some() {
+                        cx.notify();
+                    } else if !self.skills_search.is_empty() {
+                        self.skills_search.clear();
+                        cx.notify();
+                    }
+                    if consumed {
+                        return;
+                    }
+                }
+                "backspace"
+                    if !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.platform =>
+                {
+                    self.skills_search.pop();
+                    cx.notify();
+                    return;
+                }
+                "enter" => return,
+                key if !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform =>
+                {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .or_else(|| (key == "space").then(|| " ".to_string()));
+                    if let Some(typed) = typed.filter(|text| !text.is_empty()) {
+                        self.skills_search.push_str(&typed);
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if super::should_close_create_menu(self.create_menu_open, event.keystroke.key.as_str()) {
             self.create_menu_open = false;
             cx.notify();
             return;

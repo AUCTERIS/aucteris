@@ -319,6 +319,7 @@ pub struct Engine {
     data_dir: PathBuf,
     available: Vec<AgentCli>,
     sessions: Sessions,
+    composio_credentials: aucteris_runtime::composio_credentials::ComposioCredentials,
     /// Models each CLI reported, keyed by runtime base id.
     live_models: Mutex<HashMap<String, Vec<ModelChoice>>>,
 }
@@ -334,6 +335,11 @@ pub struct BotRunConfig {
     pub response_style: String,
     pub working_method: String,
     pub instructions: String,
+    pub skills: Vec<String>,
+    /// Persisted bot grants are deliberately not forwarded to a CLI until a
+    /// safe run-scoped local tool transport is available.
+    #[allow(dead_code)]
+    pub composio_connectors: Vec<String>,
     /// Absolute paths the person attached to this turn.
     pub attachments: Vec<String>,
     /// Harness-native session id from the chat's previous turn.
@@ -397,8 +403,153 @@ impl Engine {
             data_dir,
             available,
             sessions: Sessions::new()?,
+            composio_credentials:
+                aucteris_runtime::composio_credentials::ComposioCredentials::default(),
             live_models: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn composio_configured(&self) -> anyhow::Result<bool> {
+        self.composio_credentials.is_configured()
+    }
+
+    /// Composio uses Tokio-based HTTP inside GPUI callbacks, whose executor is
+    /// not a Tokio runtime. Run one bounded async operation on a dedicated
+    /// current-thread runtime instead of assuming a reactor is present.
+    pub async fn run_composio<T, F>(operation: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("composio-http".to_owned())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|runtime| runtime.block_on(operation))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Composio worker thread panicked")));
+                let _ = sender.send(result);
+            })?;
+        receiver
+            .await
+            .map_err(|_| anyhow::anyhow!("Composio worker thread stopped unexpectedly"))?
+    }
+
+    pub fn composio_runtime_tools_available(&self) -> bool {
+        // None of the currently exposed agent CLIs has a verified safe
+        // transport to a run-scoped local Composio bridge.
+        false
+    }
+
+    fn composio_user_id(&self) -> anyhow::Result<String> {
+        use std::io::Write;
+        let directory = self.data_dir.join("composio");
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = directory.join("local-user-id");
+        if let Ok(value) = std::fs::read_to_string(&path) {
+            let value = value.trim();
+            if !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Ok(value.to_owned());
+            }
+        }
+        let value = format!("octelis_{}", uuid::Uuid::new_v4().simple());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                } else {
+                    Err(error)
+                }
+            })?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(value)
+    }
+
+    fn composio_client(&self) -> anyhow::Result<aucteris_runtime::composio::ComposioApi> {
+        let key = self
+            .composio_credentials
+            .read_for_engine()?
+            .ok_or_else(|| anyhow::anyhow!("Composio Platform is not configured"))?;
+        aucteris_runtime::composio::ComposioApi::new(key.as_str(), self.composio_user_id()?)
+    }
+
+    pub async fn configure_composio(&self, api_key: &str) -> anyhow::Result<()> {
+        let api = aucteris_runtime::composio::ComposioApi::new(api_key, self.composio_user_id()?)?;
+        api.validate_key().await?;
+        self.composio_credentials.save_validated(api_key)
+    }
+
+    pub fn remove_composio(&self) -> anyhow::Result<()> {
+        self.composio_credentials.delete()
+    }
+
+    pub async fn composio_catalog(
+        &self,
+        query: &str,
+    ) -> anyhow::Result<Vec<aucteris_runtime::composio::ComposioToolkit>> {
+        self.composio_client()?.search_toolkits(query).await
+    }
+
+    pub async fn composio_accounts(
+        &self,
+    ) -> anyhow::Result<Vec<aucteris_runtime::composio::ComposioAccount>> {
+        self.composio_client()?.connected_accounts().await
+    }
+
+    pub async fn composio_connect(
+        &self,
+        toolkit_slug: &str,
+    ) -> anyhow::Result<aucteris_runtime::composio::ComposioConnectionLink> {
+        self.composio_client()?.connect(toolkit_slug).await
+    }
+
+    pub async fn composio_disconnect(&self, account_id: &str) -> anyhow::Result<()> {
+        self.composio_client()?.disconnect(account_id).await
+    }
+
+    pub async fn wait_for_composio_account(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<Option<aucteris_runtime::composio::ComposioAccount>> {
+        let api = self.composio_client()?;
+        for _ in 0..90 {
+            if let Some(account) = api.connected_account(account_id).await? {
+                if account.status.eq_ignore_ascii_case("active")
+                    || account.status.eq_ignore_ascii_case("failed")
+                {
+                    return Ok(Some(account));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Ok(None)
     }
 
     pub fn available_runtimes(&self) -> &[AgentCli] {
@@ -556,15 +707,19 @@ impl Engine {
                 SUPPORTED.iter().map(|c| c.id).collect::<Vec<_>>()
             );
         }
-        let full_prompt = compose_prompt(
-            &bot.name,
-            &bot.role,
-            &bot.personality,
-            &bot.response_style,
-            &bot.working_method,
-            &bot.instructions,
-            prompt,
-        );
+        let installed_skills = crate::infrastructure::skills::discover()
+            .into_iter()
+            .filter(|skill| skill.installed_path.is_some())
+            .collect::<Vec<_>>();
+        let available_skills = installed_skills
+            .iter()
+            .filter(|skill| {
+                bot.skills
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&skill.name))
+            })
+            .map(|skill| skill.name.clone())
+            .collect::<Vec<_>>();
         let workspace = crate::infrastructure::storage::expand_home(&bot.folder);
         let assigned_workspace = crate::infrastructure::storage::AppStorage::bot_workspace_path(
             &self.data_dir,
@@ -572,6 +727,21 @@ impl Engine {
         );
         let is_private_workspace = workspace == assigned_workspace;
         std::fs::create_dir_all(&workspace)?;
+        crate::infrastructure::skills::materialize(
+            &installed_skills,
+            &available_skills,
+            &workspace,
+        )?;
+        let full_prompt = compose_prompt(
+            &bot.name,
+            &bot.role,
+            &bot.personality,
+            &bot.response_style,
+            &bot.working_method,
+            &bot.instructions,
+            &available_skills,
+            prompt,
+        );
         #[cfg(unix)]
         if is_private_workspace {
             use std::os::unix::fs::PermissionsExt;
@@ -733,6 +903,7 @@ fn compose_prompt(
     response_style: &str,
     working_method: &str,
     instructions: &str,
+    skills: &[String],
     prompt: &str,
 ) -> String {
     let guidance = "Aucteris is a general-purpose assistant. Answer the user's request directly in the conversation. For comparisons, tables, JSON, and CSV, include the actual structured result in your answer instead of only creating files or reporting their paths. Do not create or edit files or run commands unless the user explicitly requests an artifact or an action that requires it. When returning HTML in a fenced html block, tell the user to use the Preview control provided with the block.";
@@ -755,12 +926,25 @@ fn compose_prompt(
     if !instructions.trim().is_empty() {
         profile.push(format!("Additional instructions: {}", instructions.trim()));
     }
-    if profile.is_empty() {
-        format!("{guidance}\n\nUser request:\n{prompt}")
+    let skill_guidance = if skills.is_empty() {
+        String::new()
     } else {
         format!(
-            "{guidance}\n\nBot profile:\n{}\n\nUser request:\n{prompt}",
-            profile.join("\n")
+            "\n\nSkills available (read the SKILL.md before using one):\n{}",
+            skills
+                .iter()
+                .map(|name| format!("- {name}: .aucteris/skills/{name}/SKILL.md"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    if profile.is_empty() {
+        format!("{guidance}{skill_guidance}\n\nUser request:\n{prompt}")
+    } else {
+        format!(
+            "{guidance}\n\nBot profile:\n{}{}\n\nUser request:\n{prompt}",
+            profile.join("\n"),
+            skill_guidance
         )
     }
 }
@@ -993,6 +1177,7 @@ mod personalization_tests {
             "Concise, structured answers",
             "Verify sources before concluding",
             "Ask before making assumptions",
+            &[],
             "Compare two options",
         );
         assert!(prompt.contains("Identity: Nova"));
@@ -1006,9 +1191,16 @@ mod personalization_tests {
 
     #[test]
     fn empty_personality_fields_keep_a_minimal_prompt() {
-        let prompt = compose_prompt("", "", "", "", "", "", "Hello");
+        let prompt = compose_prompt("", "", "", "", "", "", &[], "Hello");
         assert!(prompt.contains("User request:\nHello"));
         assert!(!prompt.contains("Bot profile:"));
+    }
+
+    #[test]
+    fn prompt_names_assigned_skills_and_workspace_paths() {
+        let prompt = compose_prompt("", "", "", "", "", "", &["web-research".into()], "Hello");
+        assert!(prompt.contains("web-research"));
+        assert!(prompt.contains(".aucteris/skills/web-research/SKILL.md"));
     }
 }
 
@@ -1050,6 +1242,18 @@ pub(crate) fn memory_server_config(bin: &Path, dir: &Path) -> serde_json::Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn composio_operations_run_with_a_tokio_reactor_on_a_background_thread() {
+        let value = Engine::run_composio(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            Ok::<_, anyhow::Error>(42)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(value, 42);
+    }
 
     #[test]
     fn memory_server_config_carries_command_and_isolated_directory() {

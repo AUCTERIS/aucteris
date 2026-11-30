@@ -5,13 +5,12 @@ use gpui::{
 };
 
 use crate::domain::model::{AppearancePreference, Mode};
-use crate::infrastructure::skills::Skill;
 use crate::presentation::theme::{Appearance, Theme, metrics, text as typo};
 use crate::presentation::ui::action::UiAction;
 use crate::presentation::ui::shell::Shell;
 use crate::presentation::ui::widgets;
 
-use super::{Dialog, DialogShellPresentation, PluginsFilter, SettingsPage};
+use super::{Dialog, DialogShellPresentation, SettingsPage};
 
 impl Shell {
     pub(super) fn settings_dialog(
@@ -31,13 +30,13 @@ impl Shell {
         for entry in SettingsPage::ALL {
             let selected = entry == page;
             let (glyph, detail) = match entry {
-                SettingsPage::Plugins => ("globe", "Skills and connectors"),
                 SettingsPage::General => ("panel", "Information density"),
                 SettingsPage::Appearance => ("sun", "Color theme"),
                 SettingsPage::Providers => ("sparkle", "Agent CLIs and models"),
                 SettingsPage::Behavior => ("sliders", "Message composer"),
                 SettingsPage::Shortcuts => ("terminal", "Keyboard commands"),
                 SettingsPage::About => ("bot", "App details"),
+                SettingsPage::Composio => ("plug", "Connected services"),
             };
             let hover = theme.hover_wash();
             navigation.push(
@@ -108,13 +107,13 @@ impl Shell {
         }
 
         let content = match page {
-            SettingsPage::Plugins => self.settings_plugins(theme, cx),
             SettingsPage::General => self.settings_general(theme, cx),
             SettingsPage::Appearance => self.settings_appearance(theme, cx),
             SettingsPage::Providers => self.settings_providers(theme, cx),
             SettingsPage::Behavior => self.settings_behavior(theme, cx),
             SettingsPage::Shortcuts => self.settings_shortcuts(theme),
             SettingsPage::About => self.settings_about(theme),
+            SettingsPage::Composio => self.settings_composio(theme, cx),
         };
 
         let body = div()
@@ -196,183 +195,6 @@ impl Shell {
         )
     }
 
-    fn settings_plugins(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let filters = div()
-            .flex()
-            .items_center()
-            .gap(px(metrics::SPACE_1))
-            .child(widgets::segment(
-                ("plugins-filter", 0),
-                "Connecteurs",
-                self.plugins_filter == PluginsFilter::Connectors,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.plugins_filter = PluginsFilter::Connectors;
-                    cx.notify();
-                }),
-            ))
-            .child(widgets::segment(
-                ("plugins-filter", 1),
-                "Vos skills",
-                self.plugins_filter == PluginsFilter::Skills,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.plugins_filter = PluginsFilter::Skills;
-                    cx.notify();
-                }),
-            ));
-
-        let body = match self.plugins_filter {
-            PluginsFilter::Connectors => Self::plugins_empty(
-                theme,
-                "Aucun connecteur pour l'instant",
-                "Un connecteur relie un bot à un service externe. Ils apparaîtront ici dès qu'ils seront disponibles.",
-            ),
-            PluginsFilter::Skills if self.skills.is_empty() => Self::plugins_empty(
-                theme,
-                "Aucun skill détecté",
-                "Ajoute un dossier contenant un SKILL.md dans ~/.config/opencode/skills ou ~/.claude/skills.",
-            ),
-            PluginsFilter::Skills => {
-                // `discover` groups by source, so consecutive entries share one.
-                let mut groups: Vec<(&'static str, Vec<&Skill>)> = Vec::new();
-                for skill in &self.skills {
-                    match groups.last_mut() {
-                        Some((origin, list)) if *origin == skill.origin => list.push(skill),
-                        _ => groups.push((skill.origin, vec![skill])),
-                    }
-                }
-                let mut sections = Vec::new();
-                for (origin, list) in groups {
-                    sections.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(metrics::SPACE_2))
-                            .child(widgets::section_label(origin, theme))
-                            .child(
-                                div()
-                                    .text_size(px(typo::TINY))
-                                    .text_color(theme.ink_tertiary)
-                                    .child(list.len().to_string()),
-                            )
-                            .into_any_element(),
-                    );
-                    let cards: Vec<AnyElement> = list
-                        .into_iter()
-                        .map(|skill| Self::skill_card(skill, theme))
-                        .collect();
-                    sections.push(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(metrics::SPACE_2))
-                            .children(cards)
-                            .into_any_element(),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(metrics::SPACE_3))
-                    .children(sections)
-                    .into_any_element()
-            }
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(metrics::SPACE_3))
-            .child(filters)
-            .child(Self::settings_section(
-                theme,
-                "Plugins",
-                "Les skills installés sur cet ordinateur. Les connecteurs viendront ensuite.",
-                body,
-            ))
-            .into_any_element()
-    }
-
-    fn skill_card(skill: &Skill, theme: &Theme) -> AnyElement {
-        div()
-            .w(px(metrics::PX_220))
-            .p(px(metrics::SPACE_3))
-            .flex()
-            .flex_col()
-            .gap(px(metrics::SPACE_2))
-            .rounded(px(metrics::RADIUS_CARD))
-            .bg(theme.raised)
-            .border_1()
-            .border_color(theme.hairline)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(metrics::SPACE_2))
-                    .child(
-                        div()
-                            .size(px(metrics::CONTROL_MD))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(metrics::RADIUS_CONTROL))
-                            .bg(theme.inset)
-                            .child(widgets::icon("sparkle", 14.0, theme.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(typo::META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.ink)
-                            .truncate()
-                            .child(display_name(&skill.name)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(typo::TINY))
-                    .line_height(px(typo::META_LINE))
-                    .text_color(theme.ink_tertiary)
-                    .child(summary(&skill.description)),
-            )
-            .into_any_element()
-    }
-
-    fn plugins_empty(theme: &Theme, title: &'static str, detail: &'static str) -> AnyElement {
-        div()
-            .w_full()
-            .py(px(metrics::SPACE_5))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(metrics::SPACE_1))
-            .rounded(px(metrics::RADIUS_CARD))
-            .border_1()
-            .border_color(theme.hairline)
-            .child(widgets::icon("sparkle", 22.0, theme.ink_tertiary))
-            .child(
-                div()
-                    .text_size(px(typo::META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.ink_secondary)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .max_w(px(metrics::PX_320))
-                    .text_center()
-                    .text_size(px(typo::TINY))
-                    .line_height(px(typo::META_LINE))
-                    .text_color(theme.ink_tertiary)
-                    .child(detail),
-            )
-            .into_any_element()
-    }
-
     fn settings_general(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mode = div()
             .flex()
@@ -438,6 +260,82 @@ impl Shell {
                 appearance.into_any_element(),
             ))
             .into_any_element()
+    }
+
+    fn settings_composio(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.composio_status.configured;
+        let key_field = div()
+            .id("composio-platform-key")
+            .role(gpui::Role::TextInput)
+            .aria_label("Clé API Platform Composio")
+            .aria_placeholder("composio_…")
+            .tab_index(0)
+            .focus_visible({
+                let focus = theme.focus;
+                move |style| style.border_1().border_color(focus)
+            })
+            .w_full()
+            .h(px(metrics::CONTROL_MD))
+            .px(px(metrics::SPACE_2))
+            .flex()
+            .items_center()
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.hairline)
+            .text_size(px(typo::META))
+            .text_color(if self.composio_key_input.is_empty() {
+                theme.ink_tertiary
+            } else {
+                theme.ink
+            })
+            .child(if self.composio_key_input.is_empty() {
+                "Saisir la clé Platform…".to_string()
+            } else {
+                "•".repeat(self.composio_key_input.chars().count())
+            })
+            .track_focus(&self.dialog_focus)
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.dialog_focus.clone(), cx);
+            }));
+        let hover = theme.hover_wash();
+        let save = div()
+            .id("composio-key-save")
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .px(px(metrics::SPACE_3))
+            .py(px(metrics::SPACE_2))
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.accent)
+            .text_color(theme.ink)
+            .text_size(px(typo::META))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(|this, _, _, cx| this.save_composio_key(cx)))
+            .child(if self.composio_key_busy {
+                "Vérification…"
+            } else {
+                "Tester et enregistrer"
+            });
+        let remove = div()
+            .id("composio-key-remove")
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .px(px(metrics::SPACE_3))
+            .py(px(metrics::SPACE_2))
+            .rounded(px(metrics::RADIUS_CONTROL))
+            .bg(theme.raised)
+            .text_color(theme.ink_secondary)
+            .text_size(px(typo::META))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.remove_composio_key(cx)))
+            .child("Retirer la clé");
+        let content = div().flex().flex_col().gap(px(metrics::SPACE_3))
+            .child(Self::settings_section(theme, "Composio Platform", "Configuration globale de cette installation Octelis. La clé reste dans le coffre système et n’est jamais associée à un bot ou à un runtime.", key_field.into_any_element()))
+            .child(div().flex().items_center().gap(px(metrics::SPACE_2)).child(save).when(status, |row| row.child(remove)))
+            .child(div().text_size(px(typo::META)).text_color(theme.ink_tertiary).child(if status { "Clé configurée dans le coffre système." } else { "Aucune clé configurée." }))
+            .child(div().text_size(px(typo::META)).text_color(theme.warning).child("Les connecteurs ne sont pas encore transmis aux agents : aucun transport local sûr, limité au bot et au run, n’a été validé."));
+        content.into_any_element()
     }
 
     fn settings_providers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -955,7 +853,8 @@ impl Shell {
             .into_any_element()
     }
 
-    fn info_row(theme: &Theme, label: &'static str, value: String) -> AnyElement {        div()
+    fn info_row(theme: &Theme, label: &'static str, value: String) -> AnyElement {
+        div()
             .w_full()
             .min_w_0()
             .py(px(metrics::SPACE_1))
@@ -983,43 +882,5 @@ impl Shell {
                     .child(value),
             )
             .into_any_element()
-    }
-}
-
-/// `api-design` reads as "Api design" on a card.
-fn display_name(name: &str) -> String {
-    let spaced = name.replace(['-', '_'], " ");
-    let mut chars = spaced.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
-/// One or two lines of a description, so every card keeps the same height.
-fn summary(text: &str) -> String {
-    const LIMIT: usize = 150;
-    let text = text.trim();
-    if text.chars().count() <= LIMIT {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(LIMIT).collect();
-    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
-    format!("{cut}…")
-}
-
-#[cfg(test)]
-mod plugin_card_tests {
-    use super::{display_name, summary};
-
-    #[test]
-    fn skill_names_and_summaries_fit_a_card() {
-        assert_eq!(display_name("api-design"), "Api design");
-        assert_eq!(display_name("impeccable"), "Impeccable");
-        assert_eq!(summary("  short  "), "short");
-        let long = "word ".repeat(60);
-        let cut = summary(&long);
-        assert!(cut.ends_with('…'));
-        assert!(cut.chars().count() <= 151);
     }
 }

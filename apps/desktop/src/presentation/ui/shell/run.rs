@@ -279,6 +279,18 @@ impl Shell {
             response_style: bot.response_style.to_string(),
             working_method: bot.working_method.to_string(),
             instructions: bot.instructions.to_string(),
+            skills: bot.skills.clone(),
+            composio_connectors: bot
+                .composio_connectors
+                .iter()
+                .filter(|slug| {
+                    self.composio_accounts.iter().any(|account| {
+                        account.status.eq_ignore_ascii_case("active")
+                            && account.toolkit_slug.eq_ignore_ascii_case(slug)
+                    })
+                })
+                .cloned()
+                .collect(),
             resume: if fresh_setup_run {
                 None
             } else {

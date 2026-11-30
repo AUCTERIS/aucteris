@@ -1,77 +1,53 @@
-# Plugins & skill bank — design
+# Skills — spec v1
 
-## Intent
+## Goal
 
-Give every bot a way to be *specialized* by skills. A skill is a folder with a
-`SKILL.md` (frontmatter `name` + `description`, body = instructions). The person
-browses the skills available on the machine on a dedicated **Plugins** page, and
-attaches the ones a bot needs (a researcher bot gets research skills). Attached
-skills are part of the bot's prompt and readable from its workspace, so the
-specialization holds for every runtime the app supports.
+Make skills discoverable across local agent harnesses, safely importable into Octelis, removable from the app-owned catalog, inspectable, and assignable to bots. This spec supersedes the 2026-11-29 read-only plugin bank decisions where they conflict.
 
-## Why now
+## User flow
 
-Bots currently differ only by a text profile (personality, style, method,
-instructions). Nothing lets a bot carry reusable, task-specific know-how, and
-the first Plugins draft was a Settings page that listed only OpenCode's skills.
-Both are wrong for the goal.
+The top-level **Skills** page has two tabs and a search field:
 
-## Goals
+1. **Skills installés** lists only `<data_dir>/skills`, the app-owned directory bots can use.
+2. **Vos skills** lists Codex, Claude, OpenCode, Gemini, and project-local skill folders. Source chips are `Tous · Codex · Claude · OpenCode · Gemini · Projet`.
 
-- Plugins is a top-level page of the shell, not a Settings page.
-- The bank lists every skill found on the machine, whatever harness installed
-  it (OpenCode, Claude, project-local), with its source visible.
-- A bot owns a list of skill names; the list is editable at creation (after the
-  personality fields) and later from the bot panel.
-- At run time the attached skills are copied into the bot's private workspace
-  and named in the prompt, so any runtime can use them.
-- Connectors stay a visible but empty filter.
+No connectors tab or role-based skill interview in v1.
 
-## Non-goals
+Both tabs use the same row/card: harness mark(s), skill name, a one-line-clamped frontmatter description, and a metadata line. Skills with the same case-insensitive name are one row with up to three overlapping source marks.
 
-- Installing or editing skills from the app (the bank is read-only).
-- The setup interview proposing skills by role. Phase 2.
-- Native per-runtime skill loading (`.claude/skills`, `.opencode/skills` in the
-  workspace). Phase 2 if the prompt path proves insufficient.
+- In **Vos skills**, metadata is `Skill · Codex, Claude` (the installed/Aucteris copy is not counted as an external source).
+- In **Skills installés**, metadata is `Skill · copié de Claude` when imported, or `Skill · Aucteris` for a user-created app-owned skill.
+- Clicking a row opens a detail panel showing the complete `SKILL.md` read-only.
+- **Vos skills** action: `Ajouter`, `Ajouté`, or `Mettre à jour`, based on presence and SHA-256 content hashes. `Ajouter` copies the skill directory; it never edits the original. `Mettre à jour` replaces the app-owned copy with the chosen source. If the same skill exists in multiple sources, the displayed source list is aggregated and the import/update action uses the selected source, defaulting to the first available source in stable source order.
+- **Skills installés** action: `Retirer`, with confirmation before deleting the app-owned copy.
+- Refresh the displayed state after every successful action. Batch add is deferred.
 
-## Constraints
+## Discovery and storage
 
-- Bots run sandboxed on their private workspace: a skill file outside that
-  workspace is unreadable by the agent, so skills must be copied in.
-- The bank must not be tied to one harness: the app ships nine runtimes and the
-  person uses several.
-- Existing bots have no skills: the field must deserialize as empty.
+Scan these roots in stable order, omitting roots that do not exist:
 
-## Approaches considered
+- `~/.codex/skills`
+- `~/.claude/skills`
+- `~/.config/opencode/skills`
+- `~/.gemini/skills`
+- current project `.codex/skills`, `.claude/skills`, `.opencode/skills`, `.gemini/skills`
+- `<data_dir>/skills`
 
-1. **Prompt + workspace copy (chosen).** Store names on the bot; before each run
-   copy the selected skill folders into `<workspace>/.aucteris/skills/` and list
-   them in the prompt. Runtime-agnostic, no per-CLI code.
-2. **Native runtime directories.** Link skills into `.claude/skills` or
-   `.opencode/skills` in the workspace so the CLI loads them itself. More
-   faithful, but a mapping per runtime and unverified for seven of the nine.
-3. **Prompt only.** List names/descriptions without copying. Cheapest, but the
-   agent cannot read the instructions, so the skill is a label, not a skill.
+A skill is a directory containing `SKILL.md` with YAML frontmatter `name` and `description` (name may fall back to the folder name as current behavior does). Group duplicates case-insensitively by name and retain all source paths. Read/hash complete skill directory content deterministically, not just the frontmatter file, so changes to any copied file can trigger `Mettre à jour`.
 
-## Decisions
+`skill_add(name, source)` copies the selected source directory to `<data_dir>/skills/<name>`, never mutating any scanned source. Use canonical/validated child paths and reject path traversal or symlink escapes. Keep app ownership/source and content hash metadata alongside the copied skill. `skill_remove(name)` only removes a validated app-owned directory. Missing/invalid source entries must not crash the scan. Test with an injected root list and fake HOME/data directory.
 
-- Approach 1.
-- The bank aggregates read-only sources: `~/.config/opencode/skills`,
-  `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`, the project-local
-  `.opencode/skills`, `.claude/skills`, `.codex/skills`, `.gemini/skills`, and
-  `<data_dir>/skills` for skills the person drops in themselves. A skill with
-  the same name in several harnesses is one entry that lists all its sources.
-- A harness without a `SKILL.md` format (Cursor rules, Codex prompts) is out of
-  scope: the bank only shows what can be copied and read as a skill.
-- The Plugins page has two top-level filters: `Connecteurs` (empty state) and
-  `Vos skills` (the bank), plus a search field and one chip per source to narrow
-  the bank. On this machine the bank holds ~190 entries before deduplication, so
-  search and source filters are required, not decoration.
-- `Bot.skills: Vec<String>` holds skill names. Names, not paths: a skill can be
-  reinstalled elsewhere without breaking the bot.
-- A missing skill at run time is skipped, never a run failure.
+## Bot behavior
 
-## Left to the builder
+`Bot.skills: Vec<String>` stores installed skill names only; old persisted bots deserialize with an empty vector. Forms and bot-panel editing offer only app-installed skills. Before each bot run, copy selected skills into `<workspace>/.aucteris/skills/`, refresh copies when content differs, and skip missing skill names rather than failing the run. The composed prompt names each selected skill and its workspace `SKILL.md` path.
 
-- Card layout details, the picker's exact placement inside the form, and the
-  copy strategy (copy only when the source is newer).
+## Marks and licensing
+
+Use simplified, self-authored harness monograms, not copied official logos, unless a matching asset's license has been verified. Assets live under `apps/desktop/assets/icons/harness/{codex,claude,opencode,gemini,project}.svg`; missing assets fall back to a colored monogram.
+
+## Out of scope
+
+- Connector marketplace/integrations.
+- Bulk select or `Tout ajouter` (defer unless measured volume justifies it).
+- Skill recommendations during the bot-role interview.
+- Editing source skills or editing imported skill content in the app.
